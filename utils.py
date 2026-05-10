@@ -154,6 +154,7 @@ def atomic_write_text(
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    original_mode = _preserve_file_mode(path)
     fd, tmp_path = tempfile.mkstemp(
         dir=str(path.parent), prefix=tmp_prefix, suffix=".tmp"
     )
@@ -162,7 +163,8 @@ def atomic_write_text(
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        atomic_replace(tmp_path, path)
+        real_path = atomic_replace(tmp_path, path)
+        _restore_file_mode(Path(real_path), original_mode)
     except BaseException:
         try:
             os.unlink(tmp_path)
