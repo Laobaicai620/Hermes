@@ -1,5 +1,7 @@
 """Regression tests for sudo detection and sudo password handling."""
 
+import pytest
+
 import tools.terminal_tool as terminal_tool
 
 
@@ -81,6 +83,32 @@ def test_validate_workdir_blocks_shell_metacharacters_in_windows_paths():
     assert terminal_tool._validate_workdir(r"C:\Users\Alice\project; rm -rf /")
     assert terminal_tool._validate_workdir(r"C:\Users\Alice\project$(whoami)")
     assert terminal_tool._validate_workdir("C:\\Users\\Alice\\project\nwhoami")
+
+
+@pytest.mark.parametrize("backend", ("ssh", "ssh_pwsh"))
+def test_get_env_config_preserves_ssh_tilde_cwd(monkeypatch, backend):
+    """SSH cwd '~' is expanded by the remote shell, not the Hermes host."""
+    monkeypatch.setenv("TERMINAL_ENV", backend)
+    monkeypatch.setenv("TERMINAL_CWD", "~")
+    monkeypatch.setenv("HOME", "/opt/data")
+
+    config = terminal_tool._get_env_config()
+
+    assert config["env_type"] == backend
+    assert config["cwd"] == "~"
+
+
+@pytest.mark.parametrize("backend", ("ssh", "ssh_pwsh"))
+def test_get_env_config_preserves_ssh_tilde_child_cwd(monkeypatch, backend):
+    """SSH cwd '~/x' must not become the local/container HOME path."""
+    monkeypatch.setenv("TERMINAL_ENV", backend)
+    monkeypatch.setenv("TERMINAL_CWD", "~/project")
+    monkeypatch.setenv("HOME", "/opt/data")
+
+    config = terminal_tool._get_env_config()
+
+    assert config["env_type"] == backend
+    assert config["cwd"] == "~/project"
 
 
 def test_count_real_sudo_invocations_ignores_mentions(monkeypatch):
