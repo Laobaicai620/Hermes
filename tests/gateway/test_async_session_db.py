@@ -91,7 +91,23 @@ async def test_offload_goes_through_to_thread(monkeypatch):
 # Guard: no raw self._session_db.<method>( on the gateway loop
 # --------------------------------------------------------------------------
 
-_GATEWAY_FILES = ("gateway/run.py", "gateway/slash_commands.py")
+_GATEWAY_FILES = (
+    "gateway/run.py",
+    "gateway/slash_commands.py",
+    # Loop-reachable helpers that live outside gateway/ but receive the runner
+    # (and therefore its AsyncSessionDB) as a parameter. The gateway hands
+    # ``self`` to these, so a non-awaited facade call inside them is exactly as
+    # broken as one written inline — but scanning only gateway/*.py missed them.
+    # That blind spot is why the un-awaited
+    # ``db.get_messages_as_conversation(...)`` in the model-switch warning
+    # shipped after #63712 was closed as already-fixed on the strength of this
+    # guard. Behavioural coverage for the same bug lives in
+    # tests/gateway/test_model_switch_preflight_warning.py, which executes the
+    # real helper against a real SessionDB; this scope entry only stops the
+    # pre-existing scan from reporting clean on a file it never opened.
+    "hermes_cli/context_switch_guard.py",
+    "plugins/teams_pipeline/runtime.py",
+)
 # The only legitimate non-loop paths:
 #   - SessionDB.sanitize_title: pure @staticmethod string cleaning, no DB.
 #   - self._session_db._db.<x>: the sync escape, allowed ONLY where the call is
@@ -320,3 +336,14 @@ async def test_concurrent_claim_handoff_single_winner(tmp_path):
     assert sum(results) == 1, f"exactly one claim must win, got {sum(results)}"
 
 
+
+
+@pytest.mark.asyncio
+async def test_concurrent_create_session_idempotent(tmp_path):
+    db = AsyncSessionDB(hermes_state.SessionDB(db_path=tmp_path / "state.db"))
+    sid = "s-create"
+
+    await asyncio.gather(*(db.create_session(sid, "test") for _ in range(20)))
+
+    rows = await db.list_sessions_rich(limit=100)
+    assert sum(1 for r in rows if r["id"] == sid) == 1
