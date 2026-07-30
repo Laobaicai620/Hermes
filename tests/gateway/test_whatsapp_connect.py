@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from gateway.config import Platform
+from hermes_cli._subprocess_compat import windows_hide_flags
 
 
 # ---------------------------------------------------------------------------
@@ -592,6 +593,7 @@ class TestHttpSessionLifecycle:
             capture_output=True,
             text=True,
             timeout=10,
+            creationflags=windows_hide_flags(),
         )
         mock_proc.terminate.assert_not_called()
         mock_proc.kill.assert_not_called()
