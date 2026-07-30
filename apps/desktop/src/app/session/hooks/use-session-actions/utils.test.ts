@@ -716,7 +716,7 @@ const runningProjection = (user: string): SessionResumeResponse =>
   }) as SessionResumeResponse
 
 describe('dedupeInflightUserAgainstTranscript', () => {
-  it('removes the in-flight user only when it already exists after the runtime anchor', () => {
+  it('retains the in-flight user source only when it already exists after the runtime anchor', () => {
     const runtime = [
       msg('runtime-user', 'user', 'earlier prompt', { timestamp: 1 }),
       msg('runtime-assistant', 'assistant', 'earlier answer', { timestamp: 2 })
@@ -726,8 +726,32 @@ describe('dedupeInflightUserAgainstTranscript', () => {
 
     const deduped = dedupeInflightUserAgainstTranscript(persisted, runtime, runningProjection('current prompt'))
 
-    expect(deduped.inflight?.user).toBeUndefined()
+    expect(deduped.inflight?.user).toBe('current prompt')
     expect(deduped.inflight?.assistant).toBe('partial answer')
+  })
+
+  it('preserves the assistant boundary before a queued turn when the persisted in-flight user has no delta', () => {
+    const runtime = [
+      msg('runtime-user', 'user', 'earlier prompt', { timestamp: 1 }),
+      msg('runtime-assistant', 'assistant', 'earlier answer', { timestamp: 2 })
+    ]
+
+    const persisted = [...runtime, msg('persisted-current', 'user', 'current prompt', { timestamp: 3 })]
+
+    const projection = {
+      ...runningProjection('current prompt'),
+      inflight: { user: 'current prompt', assistant: '', streaming: false },
+      queued: { user: 'queued prompt' }
+    }
+
+    const deduped = dedupeInflightUserAgainstTranscript(persisted, runtime, projection)
+    const restored = appendLiveSessionProjection(persisted, deduped)
+
+    expect(restored.map(message => message.role)).toEqual(['user', 'assistant', 'user', 'assistant', 'user'])
+    expect(restored.slice(-2).map(message => message.id)).toEqual([
+      'assistant-stream-runtime-1',
+      'user-queued-runtime-1'
+    ])
   })
 
   it('preserves an intentionally repeated prompt when the match is before the runtime anchor', () => {

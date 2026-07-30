@@ -435,10 +435,17 @@ export function preserveLocalPendingTurnMessages(
  * memory. Stable ids let repeated activate/resume hydration reconcile instead
  * of growing duplicate rows.
  */
-export function appendLiveSessionProjection(
-  messages: ChatMessage[],
-  projection: Pick<SessionResumeResponse, 'inflight' | 'queued' | 'session_id'>
-): ChatMessage[] {
+const safelyPersistedInflightUser = Symbol('safelyPersistedInflightUser')
+
+type LiveSessionProjection = Pick<SessionResumeResponse, 'inflight' | 'queued' | 'session_id'> & {
+  [safelyPersistedInflightUser]?: true
+}
+
+type ReconciledSessionResumeResponse = SessionResumeResponse & {
+  [safelyPersistedInflightUser]?: true
+}
+
+export function appendLiveSessionProjection(messages: ChatMessage[], projection: LiveSessionProjection): ChatMessage[] {
   const inflightUser = projection.inflight?.user?.trim() ?? ''
   const inflightAssistant = projection.inflight?.assistant ?? ''
   const inflightStreaming = Boolean(projection.inflight?.streaming)
@@ -486,7 +493,8 @@ export function appendLiveSessionProjection(
   const persistedInLatestRun = (text: string): boolean =>
     latestUserRun.some(message => textWithoutImageRefs(chatMessageText(message)) === textWithoutImageRefs(text))
 
-  const inflightUserAlreadyPersisted = Boolean(inflightUser) && persistedInLatestRun(inflightUser)
+  const inflightUserAlreadyPersisted =
+    projection[safelyPersistedInflightUser] === true || (Boolean(inflightUser) && persistedInLatestRun(inflightUser))
 
   if (inflightUser && !inflightUserAlreadyPersisted) {
     projected.push({
@@ -555,7 +563,7 @@ function transcriptAnchorMatches(a: ChatMessage, b: ChatMessage): boolean {
 }
 
 /**
- * Remove only an already-materialized `inflight.user` from a live projection.
+ * Mark only an already-materialized `inflight.user` for visual suppression.
  *
  * A running gateway returns two independent truths: its compressed runtime
  * history plus the current in-flight turn, while REST may already have flushed
@@ -564,14 +572,18 @@ function transcriptAnchorMatches(a: ChatMessage, b: ChatMessage): boolean {
  * find the last runtime message inside the persisted transcript and inspect only
  * the newer persisted suffix.
  *
- * If the histories have no safe common anchor, keep the projection unchanged —
- * a duplicate is recoverable, but dropping a real accepted prompt is not.
+ * Keep `inflight.user` intact because it also carries turn structure: a queued
+ * prompt needs its assistant boundary even when the persisted user has no
+ * assistant delta yet. The private marker lets the renderer suppress only that
+ * duplicate bubble. If the histories have no safe common anchor, keep the
+ * projection unchanged — a duplicate is recoverable, but dropping a real
+ * accepted prompt is not.
  */
 export function dedupeInflightUserAgainstTranscript(
   persistedMessages: ChatMessage[],
   runtimeMessages: ChatMessage[],
   projection: SessionResumeResponse
-): SessionResumeResponse {
+): ReconciledSessionResumeResponse {
   const inflightUser = projection.inflight?.user?.replace(/\s+/g, ' ').trim() ?? ''
 
   if (!inflightUser) {
@@ -609,13 +621,7 @@ export function dedupeInflightUserAgainstTranscript(
     return projection
   }
 
-  return {
-    ...projection,
-    inflight: {
-      ...projection.inflight,
-      user: undefined
-    }
-  }
+  return { ...projection, [safelyPersistedInflightUser]: true }
 }
 
 /**
