@@ -101,8 +101,18 @@ export function ProjectDialog() {
         }
 
         await runSubmit(async () => {
+          const failures: { dir: string; error: unknown }[] = []
           for (const dir of dirs) {
-            await addProjectFolder(projectId, dir)
+            try {
+              await addProjectFolder(projectId, dir)
+            } catch (err) {
+              failures.push({ dir, error: err })
+            }
+          }
+          if (failures.length > 0) {
+            failures.forEach(({ dir, error }) => {
+              notifyError(error, `Failed to add folder: ${dir}`)
+            })
           }
         })
 
