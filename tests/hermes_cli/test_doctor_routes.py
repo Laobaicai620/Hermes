@@ -127,6 +127,37 @@ def test_collect_configured_routes_uses_neutral_label_for_legacy_fallback():
     assert [route.label for route in routes] == ["model.primary", "fallback[0]"]
 
 
+def test_delegation_direct_endpoint_matches_runtime_route_resolution():
+    routes = doctor_routes.collect_configured_routes({
+        "model": {"provider": "openrouter", "default": "primary-model"},
+        "delegation": {
+            "model": "child-model",
+            "base_url": "https://example.test/anthropic",
+        },
+    })
+
+    route = next(route for route in routes if route.label == "delegation")
+    assert route.provider == "custom"
+    assert route.base_url == "https://example.test/anthropic"
+    assert route.api_mode == "anthropic_messages"
+
+
+def test_auxiliary_bare_endpoint_does_not_inherit_primary_provider():
+    routes = doctor_routes.collect_configured_routes({
+        "model": {"provider": "openrouter", "default": "primary-model"},
+        "auxiliary": {
+            "compression": {
+                "model": "summary-model",
+                "base_url": "https://summary.example.test/v1",
+            }
+        },
+    })
+
+    route = next(route for route in routes if route.label == "auxiliary.compression")
+    assert route.provider == "custom"
+    assert route.base_url == "https://summary.example.test/v1"
+
+
 def test_probe_route_executes_exact_route_without_fallback(monkeypatch):
     calls = {}
 

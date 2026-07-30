@@ -233,6 +233,7 @@ def _route_from_mapping(
     if not _nonempty_string(model) and label == "model.primary":
         model = mapping.get("default")
     explicit_model = _nonempty_string(model)
+    explicit_provider = _nonempty_string(provider)
     provider_text = (
         str(provider).strip() if _nonempty_string(provider) else inherited_provider
     )
@@ -241,6 +242,24 @@ def _route_from_mapping(
     api_mode = mapping.get("api_mode")
     base_url_text = str(base_url).strip() if _nonempty_string(base_url) else ""
     api_mode_text = str(api_mode).strip() if _nonempty_string(api_mode) else ""
+
+    if base_url_text and label == "delegation":
+        # Match delegate_tool._resolve_delegation_credentials(): direct
+        # non-native endpoints are anonymous custom routes regardless of the
+        # inherited primary provider, and their transport is URL-derived.
+        native = {"bedrock", "vertex", "google", "google-genai"}
+        if provider_text.lower() not in native:
+            from hermes_cli.runtime_provider import _detect_api_mode_for_url
+
+            provider_text = "custom"
+            if not api_mode_text:
+                api_mode_text = (
+                    _detect_api_mode_for_url(base_url_text) or "chat_completions"
+                )
+    elif base_url_text and task and not explicit_provider:
+        # Match auxiliary_client._resolve_task_provider_model(): a bare task
+        # endpoint is custom, not an inherited/auto primary-provider route.
+        provider_text = "custom"
 
     # Inherited/auto auxiliary defaults do not create a distinct route. Their
     # actual backend is already covered by the primary route.
