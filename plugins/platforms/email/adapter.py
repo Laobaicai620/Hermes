@@ -17,6 +17,8 @@ Environment variables:
 
 import asyncio
 import email as email_lib
+import html
+import html.parser
 import imaplib
 import logging
 import os
@@ -105,25 +107,144 @@ _PRE_CODE_STYLED = (
     'font-family:Menlo,Monaco,Consolas,monospace;">{}</code></pre>'
 )
 
+# ── HTML Sanitization ─────────────────────────────────────────────────
+# Allowlist-based sanitizer for outbound email HTML.
+# Mirrors the Matrix adapter pattern (html.parser-based, no bleach dependency).
+# Policy: only safe structural tags pass; event attributes, unsafe URLs,
+# and script/style blocks are stripped.
+
+_EMAIL_ALLOWED_TAGS = {
+    "a", "b", "blockquote", "br", "code", "em", "h1", "h2", "h3", "h4", "h5", "h6",
+    "hr", "i", "li", "ol", "p", "pre", "strong", "table", "tbody", "td", "th",
+    "thead", "tr", "ul", "img",
+}
+_EMAIL_VOID_TAGS = {"br", "hr", "img"}
+
+
+class _EmailHtmlSanitizer(html.parser.HTMLParser):
+    """Allowlist sanitizer for email-compatible HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._parts: list[str] = []
+        self._skip_depth = 0
+
+    @staticmethod
+    def _safe_url(value: str) -> str:
+        stripped = re.sub(r"[\x00-\x1f\x7f]+", "", value or "").strip()
+        match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*):", stripped)
+        scheme = match.group(1).lower() if match else ""
+        if scheme and scheme not in {"http", "https", "mailto"}:
+            return ""
+        return stripped
+
+    def _safe_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> str:
+        safe: list[str] = []
+        for key, value in attrs:
+            attr = str(key or "").lower()
+            raw_value = "" if value is None else str(value)
+            # Strip all event handlers
+            if attr.startswith("on"):
+                continue
+            if tag == "a" and attr == "href":
+                href = self._safe_url(raw_value)
+                if href:
+                    safe.append(f' href="{html.escape(href, quote=True)}"')
+            elif tag == "img" and attr == "src":
+                src = self._safe_url(raw_value)
+                if src:
+                    safe.append(f' src="{html.escape(src, quote=True)}"')
+            elif tag == "code" and attr == "class":
+                if re.fullmatch(r"language-[A-Za-z0-9_+.-]{1,64}", raw_value):
+                    safe.append(f' class="{html.escape(raw_value, quote=True)}"')
+            elif attr == "style":
+                # Allow inline styles (email clients need them)
+                safe.append(f' style="{html.escape(raw_value, quote=True)}"')
+        return "".join(safe)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag in {"script", "style"}:
+            self._skip_depth += 1
+            return
+        if self._skip_depth:
+            return
+        if tag not in _EMAIL_ALLOWED_TAGS:
+            return
+        if tag in _EMAIL_VOID_TAGS:
+            self._parts.append(f"<{tag}{self._safe_attrs(tag, attrs)}>")
+            return
+        self._parts.append(f"<{tag}{self._safe_attrs(tag, attrs)}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in {"script", "style"} and self._skip_depth:
+            self._skip_depth -= 1
+            return
+        if self._skip_depth or tag not in _EMAIL_ALLOWED_TAGS or tag in _EMAIL_VOID_TAGS:
+            return
+        self._parts.append(f"</{tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth:
+            self._parts.append(html.escape(data))
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._skip_depth:
+            self._parts.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if not self._skip_depth:
+            self._parts.append(f"&#{name};")
+
+    def get_html(self) -> str:
+        return "".join(self._parts)
+
+
+def _sanitize_email_html(html_str: str) -> str:
+    """Sanitize HTML for email using allowlist policy."""
+    sanitizer = _EmailHtmlSanitizer()
+    try:
+        sanitizer.feed(html_str or "")
+        sanitizer.close()
+        return sanitizer.get_html()
+    except Exception:
+        return html.escape(html_str or "")
+
+
+def _is_html(text: str) -> bool:
+    """Detect if text already contains HTML markup."""
+    return bool(re.search(r"<(?:p|div|h[1-6]|table|ul|ol|blockquote|pre|br)\b", text, re.I))
+
 
 def _markdown_to_html_email(body: str) -> str:
-    """Convert Markdown body to styled HTML email content."""
+    """Convert Markdown body to styled HTML email content.
+
+    If the body already contains HTML (detected by block-level tags),
+    sanitize it directly instead of re-rendering through Markdown.
+    """
+    if _is_html(body):
+        # Body is already HTML — sanitize and wrap, don't re-render
+        sanitized = _sanitize_email_html(body)
+        return _HERMES_EMAIL_HTML_TEMPLATE.replace("{body}", sanitized)
     import markdown as _md_mod
-    html = _md_mod.markdown(body, extensions=["tables", "fenced_code", "nl2br"])
+    html_str = _md_mod.markdown(body, extensions=["tables", "fenced_code", "nl2br"])
     # Protect <pre><code> blocks from style injection (replace with placeholders)
     pre_code_blocks = []
     def _save_block(m):
         pre_code_blocks.append(m.group(1))
         return _PRE_CODE_PLACEHOLDER.format(len(pre_code_blocks) - 1)
-    html = _PRE_CODE_BLOCK_RE.sub(_save_block, html)
+    html_str = _PRE_CODE_BLOCK_RE.sub(_save_block, html_str)
     # Inject inline styles per element (Gmail strips <style> blocks)
     for tag, style in _HERMES_EMAIL_STYLES:
-        html = re.sub(rf"<{tag}(\s|>)", rf"<{tag} {style}\1", html)
+        html_str = re.sub(rf"<{tag}(\s|>)", rf"<{tag} {style}\1", html_str)
     # Restore <pre><code> blocks with proper styling (no duplicate style=)
     for i, content in enumerate(pre_code_blocks):
-        html = html.replace(_PRE_CODE_PLACEHOLDER.format(i), _PRE_CODE_STYLED.format(content))
+        html_str = html_str.replace(_PRE_CODE_PLACEHOLDER.format(i), _PRE_CODE_STYLED.format(content))
+    # Sanitize to enforce allowlist policy (event handlers, unsafe URLs, script/style)
+    html_str = _sanitize_email_html(html_str)
     # Use .replace() instead of .format() — body may contain { } braces
-    return _HERMES_EMAIL_HTML_TEMPLATE.replace("{body}", html)
+    return _HERMES_EMAIL_HTML_TEMPLATE.replace("{body}", html_str)
 
 
 # Automated sender patterns — emails from these are silently ignored

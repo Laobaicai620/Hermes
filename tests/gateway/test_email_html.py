@@ -45,7 +45,11 @@ class TestMarkdownToHtmlEmail:
         """Body with { } braces must not break template substitution."""
         from plugins.platforms.email.adapter import _markdown_to_html_email
         html = _markdown_to_html_email("Use `{code}` here")
-        assert "{code}" not in html or "code" in html  # braces consumed or preserved
+        # Verify the code span is rendered with inline code styling
+        assert '<code style=' in html
+        assert "code" in html
+        # Verify no raw {body} placeholder remains
+        assert "{body}" not in html
 
 
 class TestAttachParts:
@@ -121,3 +125,72 @@ class TestCreateBodyPart:
         part = adapter._create_body_part("**bold**")
         assert isinstance(part, MIMEText)
         assert part.get_content_type() == "text/plain"
+
+
+class TestHtmlSanitization:
+    """Test _sanitize_email_html security policy."""
+
+    def test_script_tags_stripped(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<p>Hello</p><script>alert("xss")</script>')
+        assert "script" not in result
+        assert "alert" not in result
+        assert "Hello" in result
+
+    def test_event_handlers_stripped(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<p onclick="evil()">Click</p>')
+        assert "onclick" not in result
+        assert "Click" in result
+
+    def test_javascript_urls_stripped(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<a href="javascript:alert(1)">link</a>')
+        assert "javascript:" not in result
+
+    def test_safe_urls_preserved(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<a href="https://example.com">link</a>')
+        assert "https://example.com" in result
+
+    def test_style_tags_stripped(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<p>Text</p><style>body{display:none}</style>')
+        assert "style" not in result
+        assert "display:none" not in result
+        assert "Text" in result
+
+    def test_inline_styles_preserved(self):
+        """Inline styles are needed for email client compatibility."""
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<p style="margin:0;">Text</p>')
+        assert 'style="margin:0;"' in result
+
+    def test_disallowed_tags_stripped(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html('<p>OK</p><iframe src="evil"></iframe><embed>')
+        assert "iframe" not in result
+        assert "embed" not in result
+        assert "OK" in result
+
+    def test_allowed_tags_preserved(self):
+        from plugins.platforms.email.adapter import _sanitize_email_html
+        result = _sanitize_email_html("<p><strong>bold</strong> and <em>italic</em></p>")
+        assert "<strong>" in result
+        assert "<em>" in result
+
+
+class TestHtmlDetection:
+    """Test _is_html detection."""
+
+    def test_html_detected(self):
+        from plugins.platforms.email.adapter import _is_html
+        assert _is_html("<p>Hello</p>") is True
+        assert _is_html("<div>content</div>") is True
+        assert _is_html("<h1>Title</h1>") is True
+
+    def test_markdown_not_detected_as_html(self):
+        from plugins.platforms.email.adapter import _is_html
+        assert _is_html("**bold** and *italic*") is False
+        assert _is_html("# Heading\n\nParagraph") is False
+        assert _is_html("Just plain text.") is False
