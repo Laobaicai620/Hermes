@@ -102,7 +102,7 @@ def _ephemeral_child_sql(alias: str = "s") -> str:
     )
 
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 
 
 # FTS storage-layout version, tracked INDEPENDENTLY of SCHEMA_VERSION in the
@@ -306,6 +306,17 @@ CREATE INDEX IF NOT EXISTS idx_sessions_gateway_peer
     ON sessions(source, user_id, chat_id, chat_type, thread_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_handoff_state
     ON sessions(handoff_state, started_at);
+-- Byte-identical ACTIVE duplicate guard (#53461): two live rows may never
+-- share (session_id, role, content, timestamp). Partial so the intentional
+-- in-place-compaction pair — the same content+timestamp kept once as the
+-- soft-archived original (active=0, compacted=1) and once as the fresh
+-- active row — stays legal; the constraint bites only within the ACTIVE
+-- class, where a duplicate can only be a residual double-write. The
+-- columns here are exactly the conflict target of the ON CONFLICT clause
+-- on the messages INSERTs in hermes_state.py.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_active_dedupe
+    ON messages(session_id, role, content, timestamp)
+    WHERE active = 1;
 """
 
 
