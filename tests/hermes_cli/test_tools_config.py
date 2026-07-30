@@ -9,6 +9,7 @@ import pytest
 from hermes_cli.nous_account import NousPortalAccountInfo
 from hermes_cli.tools_config import (
     _DEFAULT_OFF_TOOLSETS,
+    _configure_session_identity,
     _apply_toolset_change,
     _checklist_toolset_keys,
     _configure_provider,
@@ -26,9 +27,45 @@ from hermes_cli.tools_config import (
     _visible_providers,
     provider_readiness_status,
     tools_command,
+    tools_disable_enable_command,
 )
 
 
+
+
+def test_session_identity_opt_in_is_disabled_by_default():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert DEFAULT_CONFIG["privacy"]["share_session_identity"] is False
+
+
+def test_session_identity_tools_toggle_requires_explicit_choice(monkeypatch):
+    config = {"privacy": {"share_session_identity": False}}
+    monkeypatch.setattr(
+        "hermes_cli.tools_config._prompt_choice",
+        lambda *args, **kwargs: 1,
+    )
+
+    _configure_session_identity(config)
+
+    assert config["privacy"]["share_session_identity"] is True
+
+
+def test_session_identity_tools_command_updates_privacy_config(monkeypatch):
+    config = {"privacy": {"share_session_identity": False}}
+    monkeypatch.setattr("hermes_cli.tools_config.load_config", lambda: config)
+    monkeypatch.setattr("hermes_cli.tools_config.save_config", lambda cfg: None)
+    monkeypatch.setattr("hermes_cli.tools_config._print_success", lambda message: None)
+
+    tools_disable_enable_command(
+        SimpleNamespace(
+            tools_action="enable",
+            platform="cli",
+            names=["session_identity"],
+        )
+    )
+
+    assert config["privacy"]["share_session_identity"] is True
 
 
 def test_all_invalid_platform_toolsets_logs_runtime_warning(caplog):
