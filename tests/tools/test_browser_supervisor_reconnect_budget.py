@@ -7,6 +7,7 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+import websockets
 
 from tools import browser_supervisor as bs
 
@@ -51,7 +52,7 @@ async def test_attach_failures_consume_full_reconnect_budget(monkeypatch, caplog
             "wss://admin:supersecret@example.test/devtools?token=topsecret"
         )
     )
-    monkeypatch.setattr(bs.websockets, "connect", _connect)
+    monkeypatch.setattr(websockets, "connect", _connect)
     monkeypatch.setattr(bs.asyncio, "sleep", _fast_sleep)
     monkeypatch.setattr(supervisor, "_read_loop", _parked_reader)
     monkeypatch.setattr(supervisor, "_attach_initial_page", attach_mock)
@@ -76,7 +77,7 @@ async def test_quick_session_drops_are_bounded(monkeypatch):
         raise RuntimeError("reader dropped")
 
     attach_mock = AsyncMock(return_value=None)
-    monkeypatch.setattr(bs.websockets, "connect", connect)
+    monkeypatch.setattr(websockets, "connect", connect)
     monkeypatch.setattr(bs.asyncio, "sleep", _fast_sleep)
     monkeypatch.setattr(supervisor, "_attach_initial_page", attach_mock)
     monkeypatch.setattr(supervisor, "_read_loop", _drop_reader)
@@ -106,7 +107,7 @@ async def test_only_stable_session_resets_failure_streak(monkeypatch):
 
     attach_mock = AsyncMock(return_value=None)
     monkeypatch.setattr(bs, "RECONNECT_STABLE_RESET_SECONDS", 0.01)
-    monkeypatch.setattr(bs.websockets, "connect", connect)
+    monkeypatch.setattr(websockets, "connect", connect)
     monkeypatch.setattr(bs.asyncio, "sleep", _fast_sleep)
     monkeypatch.setattr(supervisor, "_attach_initial_page", attach_mock)
     monkeypatch.setattr(supervisor, "_read_loop", _reader)
