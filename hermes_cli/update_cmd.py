@@ -2695,7 +2695,7 @@ def _pause_windows_gateways_for_update() -> dict | None:
         return None
 
     try:
-        from gateway.status import terminate_pid
+        from gateway.status import looks_like_gateway_command_line, terminate_pid
         from hermes_cli.gateway import (
             _capture_gateway_argv,
             _get_restart_drain_timeout,
@@ -2707,10 +2707,26 @@ def _pause_windows_gateways_for_update() -> dict | None:
         return None
 
     try:
-        running_pids = list(dict.fromkeys(find_gateway_pids(all_profiles=True)))
+        registry_pids = list(find_gateway_pids(all_profiles=True))
     except Exception as exc:
         logger.debug("Could not discover Windows gateway PIDs before update: %s", exc)
-        return None
+        registry_pids = []
+
+    # Gateway PID files and Windows task discovery can miss a shim-wrapped
+    # `python.exe -m hermes_cli.main gateway run --replace` process. It is
+    # still a venv holder, so identify it with the canonical strict gateway
+    # matcher and include it in the same pause/resume flow.
+    try:
+        venv_gateway_pids = [
+            int(pid)
+            for pid, _name, command in _m()._detect_venv_python_processes()
+            if looks_like_gateway_command_line(command)
+        ]
+    except Exception as exc:
+        logger.debug("Could not scan venv gateway holders before update: %s", exc)
+        venv_gateway_pids = []
+
+    running_pids = list(dict.fromkeys([*registry_pids, *venv_gateway_pids]))
     if not running_pids:
         # No gateway is running right now, but the user may have installed an
         # autostart entry (Scheduled Task or Startup-folder login item) — that
