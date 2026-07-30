@@ -2570,7 +2570,7 @@ def _venv_core_imports_healthy() -> tuple[bool, str]:
     return True, ""
 
 def _detect_venv_python_processes(
-    *, exclude_pids: set[int] | None = None
+    *, exclude_pids: set[int] | None = None, truncate_cmdline: bool = True
 ) -> list[tuple[int, str, str]]:
     """Find live processes running from the project venv's interpreter.
 
@@ -2584,7 +2584,9 @@ def _detect_venv_python_processes(
     Killing them from here is pointless — the Desktop app supervises its
     backend and respawns it within seconds — so the caller should refuse and
     tell the user to close the app instead. Returns ``(pid, name, cmdline)``
-    tuples; empty off-Windows / without psutil / when nothing matches. The
+    tuples; ``cmdline`` is shortened only when ``truncate_cmdline`` is true,
+    for safe human-facing diagnostics. Process-identity decisions must request
+    the full command line. Empty off-Windows / without psutil / when nothing matches. The
     calling process and its ancestors are always excluded (a CLI ``hermes
     update`` itself runs from the venv python). Never raises.
     """
@@ -2651,7 +2653,8 @@ def _detect_venv_python_processes(
         if not is_holder:
             continue
         name = info.get("name") or Path(exe).name
-        matches.append((int(pid), str(name), cmdline_raw[:120]))
+        command = cmdline_raw[:120] if truncate_cmdline else cmdline_raw
+        matches.append((int(pid), str(name), command))
     return matches
 
 def _format_venv_python_holders_message(matches: list[tuple[int, str, str]]) -> str:
@@ -2719,7 +2722,9 @@ def _pause_windows_gateways_for_update() -> dict | None:
     try:
         venv_gateway_pids = [
             int(pid)
-            for pid, _name, command in _m()._detect_venv_python_processes()
+            for pid, _name, command in _m()._detect_venv_python_processes(
+                truncate_cmdline=False
+            )
             if looks_like_gateway_command_line(command)
         ]
     except Exception as exc:
