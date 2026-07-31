@@ -217,6 +217,32 @@ class TestResolveVisionMainFirst:
 
 
 
+    def test_nous_main_vision_never_receives_text_chat_model(self):
+        """Nous main → the strict vision backend must not be handed the main
+        chat model (usually text-only, e.g. DeepSeek); Nous 404s image
+        requests routed to it. With no dedicated vision default the backend
+        resolves the Portal's tier-aware recommendation itself."""
+        with patch(
+            "agent.auxiliary_client._read_main_provider", return_value="nous",
+        ), patch(
+            "agent.auxiliary_client._read_main_model",
+            return_value="deepseek/deepseek-v4-flash",
+        ), patch(
+            "agent.auxiliary_client._resolve_task_provider_model",
+            return_value=("auto", None, None, None, None),
+        ), patch(
+            "agent.auxiliary_client._resolve_strict_vision_backend",
+            return_value=(MagicMock(), "google/gemini-3-flash-preview"),
+        ) as mock_strict:
+            from agent.auxiliary_client import resolve_vision_provider_client
+
+            provider, client, model = resolve_vision_provider_client()
+
+        assert provider == "nous"
+        assert model == "google/gemini-3-flash-preview"
+        passed_model = mock_strict.call_args.args[1]
+        assert passed_model != "deepseek/deepseek-v4-flash"
+        assert passed_model is None
 
     def test_copilot_vision_sets_vision_header(self, monkeypatch):
         """Copilot vision requests include the header required for vision routing."""

@@ -3664,6 +3664,9 @@ def _is_model_not_found_error(exc: Exception) -> bool:
         "the model `",            # OpenAI-style: "The model `X` does not exist"
         "model_not_found",
         "unknown model",
+        # Nous inference proxy generic 404 body — returned when the requested
+        # model has no vision/chat route, with no model-specific phrasing.
+        "couldn't find that",
     ))
 
 
@@ -6179,10 +6182,16 @@ def resolve_vision_provider_client(
             # DeepSeek-V4-Flash default) and _main_model_supports_vision can't be
             # trusted to catch that. Only fall back to the chat model when no
             # provider default is available (catalog unreachable).
-            vision_model = _resolve_provider_vision_default(main_provider) or main_model
+            provider_vision_default = _resolve_provider_vision_default(main_provider)
+            vision_model = provider_vision_default or main_model
             if main_provider == "nous":
+                # Only a dedicated vision default may be forwarded here — the
+                # main-model fallback would send images to the user's chat
+                # model (usually text-only, e.g. DeepSeek) and Nous 404s the
+                # request. With no default the strict backend resolves the
+                # Portal's tier-aware vision recommendation itself.
                 sync_client, default_model = _resolve_strict_vision_backend(
-                    main_provider, vision_model
+                    main_provider, provider_vision_default
                 )
                 if sync_client is not None:
                     logger.info(
