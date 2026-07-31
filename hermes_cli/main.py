@@ -1735,7 +1735,7 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
             managed = find_node_executable(bin)
             if managed:
                 return managed
-        except Exception:
+        except (ImportError, AttributeError):
             pass
         path = shutil.which(bin)
         if not path and bin == "node":
