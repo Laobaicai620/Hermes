@@ -18,6 +18,7 @@ transport:
 
 auth:
   type: api_key
+  env_var: MCP_NESSIE_API_KEY
   env:
     - name: MCP_NESSIE_API_KEY
       prompt: "Nessie API key (create one in the Nessie app under Settings -> API Keys)"
