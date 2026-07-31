@@ -148,6 +148,10 @@ _EMPTY_DIR_PROTECTED_TOP_LEVEL = frozenset({
     "logs", "memories", "sessions", "cron", "cronjobs",
     "cache", "skills", "plugins", "disk-cleanup", "optional-skills",
     "hermes-agent", "backups", "profiles", ".worktrees",
+    # User-authored / durable project trees — never sweep empty directories
+    # inside these.  A test_/tmp_ basename must not make a durable tree
+    # disposable (#75403).
+    "patches", "projects", "skins", "themes", "contributors",
 })
 
 _EMPTY_DIR_SWEEP_PRUNE_DIRS = frozenset({
@@ -277,6 +281,13 @@ def dry_run() -> Tuple[List[Dict], List[Dict]]:
                 # dry-run output too.
                 continue
 
+        # Re-validate stale "test" entries (fixes #75403): a durable
+        # project tree re-classification must also be reflected here.
+        if cat == "test":
+            re_cat = guess_category(p)
+            if re_cat != "test":
+                continue
+
         if cat == "test":
             auto.append(item)
         elif cat == "temp" and age > 7:
@@ -341,6 +352,21 @@ def quick() -> Dict[str, Any]:
         if _is_protected_cron_path(p):
             _log(f"SKIP protected cron path: {p}")
             continue
+
+        # ---- stale-state migration for 'test' category (fixes #75403) ----
+        # guess_category() no longer classifies files under durable project
+        # trees (patches/, projects/, ...) as "test", but tracked.json may
+        # still carry stale "test" entries for such paths from before the
+        # fix.  Re-classify and drop them so a one-time misclassification
+        # never deletes a durable file on a later cleanup.
+        if cat == "test":
+            re_cat = guess_category(p)
+            if re_cat != "test":
+                _log(
+                    f"SKIP stale test entry: {p} "
+                    f"(re-classified as {re_cat!r})"
+                )
+                continue
 
         should_delete = (
             cat == "test"
@@ -563,6 +589,12 @@ def guess_category(path: Path) -> Optional[str]:
             "disk-cleanup", "logs", "memories", "sessions", "config.yaml",
             "skills", "plugins", ".env", "USER.md", "MEMORY.md", "SOUL.md",
             "auth.json", "hermes-agent",
+            # Durable project / config trees — a test_/tmp_ basename inside
+            # these must never be inferred as disposable (#75403, also
+            # #32164, #37721).  Only files created in scratch locations are
+            # auto-tracked.
+            "patches", "projects", "skins", "themes", "contributors",
+            "profiles", "backups", "optional-skills",
         }:
             return None
         if top == "cron" or top == "cronjobs":
