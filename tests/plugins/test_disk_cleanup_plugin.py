@@ -419,3 +419,159 @@ class TestBundledDiscovery:
         mgr.discover_and_load()
         assert "memory" not in mgr._plugins
         assert "context_engine" not in mgr._plugins
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for #75403 — durable test files must not be auto-deleted
+# ---------------------------------------------------------------------------
+
+class TestDurableTestFileProtection75403:
+    """A file named ``test_*`` / ``tmp_*`` inside a durable project/config
+    tree must never be treated as disposable, and a pre-existing file the
+    agent merely edited must never be auto-tracked for deletion."""
+
+    # --- Layer 1: guess_category must not infer disposability from a
+    # basename inside durable project trees -------------------------------
+
+    def test_guess_category_excludes_durable_project_trees(self, _isolate_env):
+        dg = _load_lib()
+        for tree in ("patches", "projects", "skins", "themes", "contributors"):
+            p = _isolate_env / tree / "tests" / "test_manager.py"
+            p.parent.mkdir(parents=True)
+            p.write_text("x")
+            assert dg.guess_category(p) is None, (
+                f"{tree}/ test file must not be disposable (#75403)"
+            )
+
+    def test_guess_category_excludes_backups_profiles_optional_skills(self, _isolate_env):
+        # These are already in the empty-dir protected set, but guess_category
+        # must also skip them so files inside are never auto-tracked.
+        dg = _load_lib()
+        for tree in ("backups", "profiles", "optional-skills"):
+            p = _isolate_env / tree / "tmp_snapshot.json"
+            p.parent.mkdir(parents=True)
+            p.write_text("x")
+            assert dg.guess_category(p) is None, (
+                f"{tree}/ tmp file must not be disposable (#75403)"
+            )
+
+    # --- Layer 2: the empty-directory sweep must never prune durable
+    # project trees --------------------------------------------------------
+
+    def test_quick_does_not_sweep_empty_durable_project_dirs(self, _isolate_env):
+        dg = _load_lib()
+        durable_empty = _isolate_env / "patches" / "tests" / "empty"
+        durable_empty.mkdir(parents=True)
+        dg.quick()
+        assert (_isolate_env / "patches").exists(), (
+            "patches/ durable tree must not be swept (#75403)"
+        )
+
+    # --- Layer 3: pre-existing files must not be auto-tracked when a tool
+    # merely edits them (covers arbitrary trees + /tmp worktrees a static
+    # allowlist cannot enumerate) ------------------------------------------
+
+    def test_preexisting_test_file_not_tracked_on_edit(self, _isolate_env):
+        pi = _load_plugin_init()
+        p = _isolate_env / "scratch" / "test_existing.py"
+        p.parent.mkdir(parents=True)
+        p.write_text("original")  # exists BEFORE the tool call
+        # pre_tool_call snapshots pre-existence
+        pi._on_pre_tool_call(
+            tool_name="write_file",
+            args={"path": str(p), "content": "edited"},
+            task_id="t75403a", session_id="s75403a",
+        )
+        # post_tool_call (file merely edited) must NOT track it
+        pi._on_post_tool_call(
+            tool_name="write_file",
+            args={"path": str(p), "content": "edited"},
+            result="OK",
+            task_id="t75403a", session_id="s75403a",
+        )
+        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
+        assert not tracked_file.exists() or json.loads(tracked_file.read_text()) == []
+
+    def test_preexisting_test_file_in_durable_tree_not_tracked(self, _isolate_env):
+        # Combined L1 + L3: editing a pre-existing test file in patches/ is
+        # protected both by the durable-tree exclusion and by pre-existence.
+        pi = _load_plugin_init()
+        p = _isolate_env / "patches" / "tests" / "test_manager.py"
+        p.parent.mkdir(parents=True)
+        p.write_text("x")
+        pi._on_pre_tool_call(
+            tool_name="write_file",
+            args={"path": str(p)},
+            task_id="t75403c", session_id="s75403c",
+        )
+        pi._on_post_tool_call(
+            tool_name="write_file",
+            args={"path": str(p)},
+            result="OK",
+            task_id="t75403c", session_id="s75403c",
+        )
+        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
+        assert not tracked_file.exists() or json.loads(tracked_file.read_text()) == []
+
+    def test_newly_created_test_file_still_tracked(self, _isolate_env):
+        # Edge case: a genuinely NEW test file in scratch MUST still be
+        # tracked and cleaned up — the fix must not neuter the plugin.
+        pi = _load_plugin_init()
+        p = _isolate_env / "test_brand_new.py"
+        # pre_tool_call fires while the file does not yet exist
+        pi._on_pre_tool_call(
+            tool_name="write_file",
+            args={"path": str(p), "content": "x"},
+            task_id="t75403b", session_id="s75403b",
+        )
+        # the tool then creates the file
+        p.write_text("x")
+        pi._on_post_tool_call(
+            tool_name="write_file",
+            args={"path": str(p), "content": "x"},
+            result="OK",
+            task_id="t75403b", session_id="s75403b",
+        )
+        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
+        data = json.loads(tracked_file.read_text())
+        assert len(data) == 1
+        assert data[0]["category"] == "test"
+
+    # --- Layer 4: stale tracked entries (from before the fix) must not be
+    # deleted on the next cleanup ------------------------------------------
+
+    def test_quick_skips_stale_test_entry_for_durable_tree(self, _isolate_env):
+        dg = _load_lib()
+        p = _isolate_env / "patches" / "tests" / "test_manager.py"
+        p.parent.mkdir(parents=True)
+        p.write_text("x")
+        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
+        tracked_file.parent.mkdir(parents=True, exist_ok=True)
+        tracked_file.write_text(json.dumps([{
+            "path": str(p),
+            "category": "test",
+            "timestamp": "2025-01-01T00:00:00+00:00",
+            "size": 1,
+        }]))
+        summary = dg.quick()
+        assert summary["deleted"] == 0, (
+            "stale test entry in durable tree must not be deleted (#75403)"
+        )
+        assert p.exists()
+
+    def test_dry_run_omits_stale_test_entry_for_durable_tree(self, _isolate_env):
+        dg = _load_lib()
+        p = _isolate_env / "patches" / "tests" / "test_manager.py"
+        p.parent.mkdir(parents=True)
+        p.write_text("x")
+        tracked_file = _isolate_env / "disk-cleanup" / "tracked.json"
+        tracked_file.parent.mkdir(parents=True, exist_ok=True)
+        tracked_file.write_text(json.dumps([{
+            "path": str(p),
+            "category": "test",
+            "timestamp": "2025-01-01T00:00:00+00:00",
+            "size": 1,
+        }]))
+        auto, prompt = dg.dry_run()
+        assert len(auto) == 0, "stale test entry must not appear in dry-run auto"
+        assert len(prompt) == 0
