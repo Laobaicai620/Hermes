@@ -1603,6 +1603,129 @@ class TestSendMediaTimeoutCancelsFuture:
         assert adapter.send_video.call_args[1]["video_path"] == str(fast.resolve())
 
 
+class TestCronDockerMediaTaskBinding:
+    """A cron attachment that only exists inside the job's container must survive
+    ``_deliver_result``'s own translate+filter step and reach the adapter.
+
+    Regression for an ordering bug: ``_deliver_result`` extracts MEDIA paths,
+    translates them, and then FILTERS them (``filter_media_delivery_paths``
+    drops anything that doesn't resolve on the host) — and the adapter media
+    send downstream is guarded on that filtered list being non-empty. So an
+    UNSCOPED translation at that first step silently drops a container-only
+    path whenever zero or 2+ Docker environments are active gateway-wide, and
+    the task-bound translation inside ``_send_media_via_adapter`` never gets a
+    chance to run. Passing the job's own id as ``task_id`` at the earliest
+    translation is what makes the task-bound lookup reachable (#64889).
+    """
+
+    class _Env:
+        def __init__(self, container_id):
+            self._container_id = container_id
+
+    def test_container_only_media_reaches_adapter_with_two_active_envs(
+        self, tmp_path, monkeypatch
+    ):
+        from concurrent.futures import Future
+
+        from gateway.config import Platform
+
+        # Host directory the job container's /workspace is bind-mounted from.
+        host_ws = tmp_path / "ws"
+        host_ws.mkdir()
+        produced = host_ws / "chart.png"
+        produced.write_bytes(b"png-bytes")
+        monkeypatch.setattr(
+            "gateway.platforms.base.MEDIA_DELIVERY_SAFE_ROOTS", (host_ws,)
+        )
+
+        # TWO concurrently-active environments: an unscoped mount-table lookup
+        # refuses to guess between them and returns nothing, so ONLY a
+        # task_id-scoped lookup can resolve this job's container. This is the
+        # exact multi-session condition the bug needed.
+        import tools.terminal_tool as terminal_tool
+
+        monkeypatch.setattr(
+            terminal_tool,
+            "_active_environments",
+            {
+                "docker-cron-job": self._Env("container-self"),
+                "unrelated-other-task": self._Env("container-other"),
+            },
+        )
+
+        inspected = []
+
+        def fake_subprocess_run(cmd, **kwargs):
+            # Only intercept the docker inspect the mount-table lookup makes.
+            if not (isinstance(cmd, list) and cmd[:2] == ["docker", "inspect"]):
+                raise AssertionError(f"unexpected subprocess call: {cmd}")
+            container_id = cmd[-1]
+            inspected.append(container_id)
+            mounts = (
+                [{"Type": "bind", "Destination": "/workspace", "Source": str(host_ws)}]
+                if container_id == "container-self"
+                else []
+            )
+            return MagicMock(returncode=0, stdout=json.dumps(mounts))
+
+        adapter = AsyncMock()
+        adapter.send.return_value = MagicMock(success=True)
+        adapter.send_image_file.return_value = MagicMock(success=True)
+
+        pconfig = MagicMock()
+        pconfig.enabled = True
+        mock_cfg = MagicMock()
+        mock_cfg.platforms = {Platform.DISCORD: pconfig}
+
+        loop = MagicMock()
+        loop.is_running.return_value = True
+
+        def fake_run_coro(coro, _loop):
+            import asyncio as _asyncio
+
+            future = Future()
+            try:
+                future.set_result(_asyncio.run(coro))
+            except BaseException as exc:  # noqa: BLE001
+                future.set_exception(exc)
+            return future
+
+        job = {
+            "id": "docker-cron-job",
+            "deliver": "origin",
+            "origin": {"platform": "discord", "chat_id": "555"},
+        }
+
+        with patch("gateway.config.load_gateway_config", return_value=mock_cfg), \
+             patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
+             patch("subprocess.run", side_effect=fake_subprocess_run), \
+             patch("asyncio.run_coroutine_threadsafe", side_effect=fake_run_coro):
+            error = _deliver_result(
+                job,
+                "Here is the chart\nMEDIA:/workspace/chart.png",
+                adapters={Platform.DISCORD: adapter},
+                loop=loop,
+            )
+
+        assert error is None
+        # The container path resolved to its host equivalent and was delivered
+        # as a native attachment -- not dropped by the pre-filter.
+        adapter.send_image_file.assert_called_once()
+        assert adapter.send_image_file.call_args[1]["image_path"] == str(
+            produced.resolve()
+        )
+        # Resolution went through the job's OWN container, never the unrelated
+        # one. Inspected twice because _send_media_via_adapter re-runs the same
+        # task-bound translation on the already-host path -- an idempotent
+        # no-op (the path now exists on the host, so no extraction is
+        # attempted); asserted as a set so that harmless re-run isn't pinned as
+        # a behavioral contract.
+        assert set(inspected) == {"container-self"}
+        # Text still delivered with the tag stripped.
+        adapter.send.assert_called_once()
+        assert "MEDIA:" not in adapter.send.call_args[0][1]
+
+
 class TestCronDeliveryTargets:
     """``cron_delivery_targets`` powers the dashboard delivery dropdown.
 

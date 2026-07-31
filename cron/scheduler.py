@@ -1339,6 +1339,15 @@ def _send_media_via_adapter(
     # (#64889), so this resolves the run's own Docker environment directly
     # instead of degrading to mount-table-only / single-Docker-environment-only
     # translation.
+    #
+    # _deliver_result() already ran this same task-bound translation before its
+    # own filter (it has to -- see the comment there), so for that caller this
+    # is a no-op re-run on already-host paths: _translate_one_docker_path only
+    # attempts container extraction for a path that does NOT exist on the host,
+    # so a resolved path costs one Path.exists() and never shells out. Kept
+    # because this helper is also called directly (tests, and any future
+    # caller passing raw extracted paths), so it must not depend on someone
+    # else having translated first.
     media_files = BasePlatformAdapter.translate_docker_media_paths(
         media_files, task_id=str(job.get("id") or "") or None
     )
@@ -1518,12 +1527,25 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
 
     # Extract MEDIA: tags so attachments are forwarded as files, not raw text.
     # Docker terminal backend writes inside the container; remap container
-    # paths to host equivalents before the host-side filter runs. Degrades to
-    # mount-table-only / single-Docker-environment-only — see the sibling call
-    # in _send_media_via_adapter above and NousResearch/hermes-agent#64889.
+    # paths to host equivalents BEFORE the host-side filter runs, because that
+    # filter drops any path that doesn't resolve on the host. ``job["id"]`` is
+    # the same task_id run_job() passes into agent.run_conversation() (#64889),
+    # so this resolves the job's own Docker environment directly rather than
+    # degrading to mount-table-only / single-Docker-environment-only
+    # translation.
+    #
+    # Threading task_id in HERE (not only at the sibling
+    # _send_media_via_adapter call) is what makes the task-bound lookup
+    # reachable at all for a container-only path: the filter below runs first
+    # and empties media_files, and the adapter send is guarded on
+    # `media_files` being non-empty -- so an unscoped translation at this
+    # point silently drops the attachment before the task-bound translation
+    # downstream ever sees it.
     from gateway.platforms.base import BasePlatformAdapter
     media_files, cleaned_delivery_content = BasePlatformAdapter.extract_media(delivery_content)
-    media_files = BasePlatformAdapter.translate_docker_media_paths(media_files)
+    media_files = BasePlatformAdapter.translate_docker_media_paths(
+        media_files, task_id=str(job.get("id") or "") or None
+    )
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
 
     # Resolve the delivery-mirror gate ONCE (default off). When on, each
