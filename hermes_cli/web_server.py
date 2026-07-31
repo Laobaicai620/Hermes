@@ -11173,6 +11173,23 @@ def _prune_sessions(body: SessionPrune):
 # Log viewer endpoint
 # ---------------------------------------------------------------------------
 
+_LOG_VIEW_DEFAULT_LINES = 100
+_LOG_VIEW_MAX_LINES = 500
+
+
+def _clamp_log_view_lines(value: int) -> int:
+    """Clamp dashboard log viewer line count to a safe positive range.
+
+    A bare ``min(lines, 500)`` is not enough: negative ``lines`` values keep
+    the negative number (``min(-1, 500) == -1``), and Python negative slices
+    then return nearly the entire log buffer instead of a short tail.
+    """
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return _LOG_VIEW_DEFAULT_LINES
+    return max(1, min(_LOG_VIEW_MAX_LINES, parsed))
+
 
 @app.get("/api/logs")
 async def get_logs(
@@ -11211,9 +11228,10 @@ async def get_logs(
     else:
         comp_prefixes = None
 
+    safe_lines = _clamp_log_view_lines(lines)
     has_filters = bool(min_level or comp_prefixes or search)
     result = _read_tail(
-        log_path, min(lines, 500) if not search else 2000,
+        log_path, safe_lines if not search else 2000,
         has_filters=has_filters,
         min_level=min_level,
         component_prefixes=comp_prefixes,
@@ -11223,7 +11241,7 @@ async def get_logs(
     # trim to the requested line count afterward.
     if search:
         needle = search.lower()
-        result = [l for l in result if needle in l.lower()][-min(lines, 500):]
+        result = [l for l in result if needle in l.lower()][-safe_lines:]
     return {"file": file, "lines": result}
 
 
