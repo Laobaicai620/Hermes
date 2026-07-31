@@ -32,7 +32,6 @@ from agent.display import (
     redact_tool_args_for_display as _redact_tool_args_for_display,
     _detect_tool_failure,
 )
-from agent.tool_guardrails import ToolGuardrailDecision
 from agent.tool_dispatch_helpers import (
     _is_destructive_command,
     _is_multimodal_tool_result,
@@ -294,13 +293,7 @@ def _tool_search_scoped_names(agent) -> frozenset:
 
 
 def _tool_search_scoped_direct_names(agent) -> frozenset:
-    """Return eager tool names visible in this session.
-
-    This is the companion scope gate for recovering a model-emitted
-    ``tool_call`` wrapper around an already visible tool.  It is deliberately
-    derived from the same session-scoped definitions as the deferred catalog,
-    so compatibility unwrapping cannot widen tool access.
-    """
+    """Return eager tool names visible in this session."""
     try:
         import model_tools
         from tools import tool_search as _ts
@@ -2023,9 +2016,6 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                 ):
                     return
             break
-
-        if agent.tool_delay > 0 and i < len(assistant_message.tool_calls):
-            time.sleep(agent.tool_delay)
 
     # ── Per-turn aggregate budget enforcement ─────────────────────────
     num_tools_seq = len(assistant_message.tool_calls)
