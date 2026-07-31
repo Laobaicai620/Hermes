@@ -4372,3 +4372,57 @@ class TestStartupTimeoutPhaseDetail:
                 assert False, "expected RuntimeError"
             except RuntimeError as e:
                 assert "stuck in phase: unknown" in str(e)
+
+
+def test_task_desktop_backend_reuses_terminal_lease(monkeypatch):
+    from tools.computer_use import tool
+
+    backend = MagicMock()
+    managed_lease = MagicMock()
+    managed_lease.environment.get_computer_backend.return_value = backend
+    manager = MagicMock()
+    manager.get.return_value = managed_lease
+
+    monkeypatch.setattr(tool, "_desktop_sandbox_enabled", lambda: True, raising=False)
+    monkeypatch.setattr(
+        tool,
+        "get_desktop_sandbox_manager",
+        lambda: manager,
+        raising=False,
+    )
+
+    assert tool._get_task_desktop_backend("task-1") is backend
+    manager.get.assert_called_once_with("task-1")
+    manager.acquire.assert_not_called()
+
+
+def test_task_desktop_backend_acquires_for_computer_first_flow(monkeypatch):
+    from tools.computer_use import tool
+
+    backend = MagicMock()
+    managed_lease = MagicMock()
+    managed_lease.environment.get_computer_backend.return_value = backend
+    manager = MagicMock()
+    manager.get.return_value = None
+    manager.acquire.return_value = managed_lease
+
+    monkeypatch.setattr(tool, "_desktop_sandbox_enabled", lambda: True, raising=False)
+    monkeypatch.setattr(
+        tool,
+        "get_desktop_sandbox_manager",
+        lambda: manager,
+        raising=False,
+    )
+
+    assert tool._get_task_desktop_backend("task-2") is backend
+    manager.get.assert_called_once_with("task-2")
+    manager.acquire.assert_called_once_with("task-2")
+
+
+def test_desktop_sandbox_tool_registers_through_builtin_discovery():
+    import tools.desktop_sandbox_tool  # noqa: F401
+    from tools.registry import registry
+
+    entry = registry._tools.get("desktop_sandbox")
+    assert entry is not None
+    assert entry.toolset == "desktop_sandbox"
