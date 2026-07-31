@@ -278,11 +278,59 @@ def _volume_destination(vol: str) -> Optional[str]:
     segment; a trailing ``:ro`` / ``:rw`` / ``:z`` mode token, if present,
     is a third segment and ignored.  Returns ``None`` if there is no
     container side.
+
+    **Windows host paths** are the exception: a drive-prefixed path like
+    ``C:\\Users:/data`` contains a colon between the drive letter and the
+    directory, so a naive ``split(':')[1]`` returns ``'\\Users'`` instead of
+    the container destination ``'/data'``. We detect a Windows drive
+    letter (single ASCII letter followed by ``:\\``) or a UNC path
+    (``\\\\server\\share``) and treat the *last* colon-separated segment
+    as the destination (with the mode suffix, if any, stripped). This
+    matches the parsing rules Docker itself uses for Windows bind specs
+    (see Docker docs for ``-v`` on Windows).
+
+    Examples::
+
+        _volume_destination("/host:/container")        == "/container"
+        _volume_destination("/host:/container:ro")     == "/container"
+        _volume_destination("C:\\Users:/data")          == "/data"
+        _volume_destination("C:\\Users:/data:ro")       == "/data"
+        _volume_destination("\\\\srv\\share:/data")     == "/data"
+        _volume_destination("/just-a-host-path")        is None
+        _volume_destination("")                         is None
     """
+    if not vol:
+        return None
     parts = vol.split(":")
     if len(parts) < 2:
         return None
-    return parts[1]
+    # Windows host path: a drive letter ("C:\\" / "c:\\") or UNC prefix
+    # ("\\\\server\\share") means the first segment carries a colon we
+    # shouldn't split on. The container destination is then the LAST
+    # segment (mode suffix already stripped by partition logic below).
+    if len(parts) >= 3 and (
+            (len(parts[0]) == 1 and parts[0].isalpha())          # drive letter
+            or parts[0].startswith("\\\\")                        # UNC path
+            or parts[0].startswith("//")                          # POSIX UNC-style
+        ):
+            # Windows: ``parts`` is ``[drive, dir..., destination, mode]``
+            # (or shorter if the container path is just one segment). The
+            # container destination is the segment immediately before the
+            # optional mode token — i.e. the second-to-last element when a
+            # mode suffix is present, the last element otherwise. A short
+            # final segment matching ``ro`` / ``rw`` / ``z`` / ``Z`` / ``shared``
+            # / ``slave`` / ``private`` / ``unbindable`` / ``rshared`` /
+            # ``rslave`` / ``rprivate`` / ``runbindable`` / ``nocopy`` is the
+            # mode; everything else is the destination.
+            _MODE_TOKENS = {"ro", "rw", "z", "Z", "shared", "slave",
+                            "private", "unbindable", "rshared", "rslave",
+                            "rprivate", "runbindable", "nocopy"}
+            if len(parts) >= 3 and parts[-1] in _MODE_TOKENS:
+                return parts[-2] or None
+            return parts[-1] or None
+    # POSIX path: the second segment is the destination; the optional
+    # third segment is the mode suffix and is ignored.
+    return parts[1] or None
 
 
 def _resolved_docker_volumes(passed_volumes) -> list[str]:
@@ -326,15 +374,33 @@ def _resolved_docker_volumes(passed_volumes) -> list[str]:
     return merged
 
 
-def _container_bind_mounts(docker_exe: str, container_id: str) -> set[str]:
-    """Return the set of bind-mount ``Destination`` paths in *container_id*.
+# Sentinel for "we couldn't inspect the container's mount list" — distinct
+# from ``set()`` (which would mean "the container genuinely has no bind
+# mounts") so the reuse-path staleness check can skip the
+# ``required_dests - actual_dests`` comparison rather than treating every
+# configured destination as missing and removing the container on a
+# transient ``docker inspect`` failure. See #73814 reviewer feedback:
+# returning an empty set here is fail-DANGEROUS, not fail-open.
+_BIND_MOUNTS_INSPECT_FAILED: object = object()
+
+
+def _container_bind_mounts(docker_exe: str, container_id: str):
+    """Return the set of bind-mount ``Destination`` paths in *container_id*,
+    or the ``_BIND_MOUNTS_INSPECT_FAILED`` sentinel when ``docker inspect``
+    could not be run.
 
     Black-box: asks the Docker daemon via ``inspect`` (the same source the
     reuse path already trusts for NetworkMode / FinishedAt).  ``tmpfs`` and
     named-volume mounts are excluded — only ``bind`` mounts correspond to
-    ``docker_volumes`` entries.  Returns an empty set on any failure so the
-    reuse-path staleness check fails *open* (no churn) rather than removing
-    a healthy container on a transient inspect error.
+    ``docker_volumes`` entries.
+
+    On any failure (timeout, OSError, non-zero exit, malformed output) the
+    function returns the distinct sentinel ``_BIND_MOUNTS_INSPECT_FAILED``
+    instead of an empty set.  Callers MUST compare against the sentinel and
+    skip the staleness check on inspection failure: subtracting ``set()``
+    from ``required_dests`` would make every configured destination look
+    "missing", causing the caller to run ``docker rm -f`` on a perfectly
+    healthy container (#73814 reviewer feedback).
     """
     try:
         result = subprocess.run(
@@ -349,13 +415,13 @@ def _container_bind_mounts(docker_exe: str, container_id: str) -> set[str]:
         )
     except (subprocess.TimeoutExpired, OSError) as e:
         logger.debug("docker inspect Mounts failed for %s: %s", container_id[:12], e)
-        return set()
+        return _BIND_MOUNTS_INSPECT_FAILED
     if result.returncode != 0:
         logger.debug(
             "docker inspect Mounts returned %d for %s: %s",
             result.returncode, container_id[:12], result.stderr.strip(),
         )
-        return set()
+        return _BIND_MOUNTS_INSPECT_FAILED
     dests: set[str] = set()
     for ln in result.stdout.splitlines():
         ln = ln.strip()
@@ -1511,30 +1577,44 @@ class DockerEnvironment(BaseEnvironment):
                     actual_dests = _container_bind_mounts(
                         self._docker_exe, container_id,
                     )
-                    missing = required_dests - actual_dests
-                    if missing:
-                        logger.warning(
-                            "Existing container %s is missing configured "
-                            "docker_volumes destination(s) %s — removing it "
-                            "and starting fresh so the new mounts apply "
+                    # ``actual_dests`` may be the inspect-failure sentinel
+                    # (timeout, daemon unreachable, etc.). Skip the
+                    # staleness check rather than treating every configured
+                    # destination as "missing" and removing a healthy
+                    # container. (#73814 reviewer feedback: fail-open here,
+                    # not fail-DANGEROUS.)
+                    if actual_dests is _BIND_MOUNTS_INSPECT_FAILED:
+                        logger.debug(
+                            "Could not inspect container %s mounts; "
+                            "skipping docker_volumes staleness check "
                             "(task=%s, profile=%s).",
-                            container_id[:12], sorted(missing),
-                            task_label, profile_name,
+                            container_id[:12], task_label, profile_name,
                         )
-                        try:
-                            subprocess.run(
-                                [self._docker_exe, "rm", "-f", container_id],
-                                capture_output=True,
-                                text=True, encoding="utf-8",
-                                errors="replace", timeout=30, check=False,
-                                stdin=subprocess.DEVNULL,
-                            )
-                        except (subprocess.TimeoutExpired, OSError) as e:
+                    else:
+                        missing = required_dests - actual_dests
+                        if missing:
                             logger.warning(
-                                "Failed to remove stale-mount container %s: %s",
-                                container_id[:12], e,
+                                "Existing container %s is missing configured "
+                                "docker_volumes destination(s) %s — removing it "
+                                "and starting fresh so the new mounts apply "
+                                "(task=%s, profile=%s).",
+                                container_id[:12], sorted(missing),
+                                task_label, profile_name,
                             )
-                        existing = None
+                            try:
+                                subprocess.run(
+                                    [self._docker_exe, "rm", "-f", container_id],
+                                    capture_output=True,
+                                    text=True, encoding="utf-8",
+                                    errors="replace", timeout=30, check=False,
+                                    stdin=subprocess.DEVNULL,
+                                )
+                            except (subprocess.TimeoutExpired, OSError) as e:
+                                logger.warning(
+                                    "Failed to remove stale-mount container %s: %s",
+                                    container_id[:12], e,
+                                )
+                            existing = None
             if existing is not None:
                 container_id, state = existing
                 self._container_id = container_id

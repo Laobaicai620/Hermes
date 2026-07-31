@@ -131,6 +131,65 @@ def test_volume_destination_parses_three_segment():
     assert docker_env._volume_destination("") is None
 
 
+def test_volume_destination_handles_windows_drive_prefix():
+    """#73814 reviewer feedback: a Windows host path like ``C:\\Users:/data``
+    contains a colon between the drive letter and the directory. A naive
+    ``split(':')[1]`` returns ``'\\Users'`` instead of ``'/data'``. The parser
+    must recognise a single-letter drive prefix or a UNC root and use the
+    LAST colon-separated segment (with any mode suffix stripped) as the
+    destination, matching Docker's own ``-v`` parsing on Windows."""
+    # Drive-letter host path
+    assert docker_env._volume_destination(r"C:\Users:/data") == "/data"
+    # Drive letter + mode
+    assert docker_env._volume_destination(r"C:\Users:/data:ro") == "/data"
+    assert docker_env._volume_destination(r"d:/work:/app:rw") == "/app"
+    # UNC path
+    assert docker_env._volume_destination(r"\\srv\share:/data") == "/data"
+    assert docker_env._volume_destination(r"\\srv\share:/data:z") == "/data"
+    # Container path with multiple colons: still takes the last segment.
+    # (Docker accepts this for IPv6 bind sources like ``[::1]:80:/data``;
+    # we just have to not break the existing two-segment case while
+    # handling Windows.)
+    assert docker_env._volume_destination(r"C:\path:/container") == "/container"
+
+
+def test_container_bind_mounts_returns_sentinel_on_inspect_failure(monkeypatch):
+    """#73814 reviewer feedback: ``_container_bind_mounts`` returning ``set()``
+    on inspect failure makes the caller subtract that from ``required_dests``
+    and treat every configured destination as "missing", causing ``docker rm
+    -f`` on a perfectly healthy container. The function must return a
+    distinct sentinel so the caller can skip the staleness check."""
+    sentinel = docker_env._BIND_MOUNTS_INSPECT_FAILED
+    # Subprocess timeout
+    import subprocess as sp
+    class _Timeout(sp.TimeoutExpired):
+        pass
+    def _raise_timeout(*a, **kw):
+        raise _Timeout(cmd=a[0] if a else "docker", timeout=10)
+    monkeypatch.setattr(docker_env.subprocess, "run", _raise_timeout)
+    assert docker_env._container_bind_mounts("docker", "abc") is sentinel
+
+    # Non-zero exit
+    def _raise_rc(*a, **kw):
+        from types import SimpleNamespace
+        return SimpleNamespace(returncode=1, stdout="", stderr="boom")
+    monkeypatch.setattr(docker_env.subprocess, "run", _raise_rc)
+    assert docker_env._container_bind_mounts("docker", "abc") is sentinel
+
+    # Successful inspect returns a real set, not the sentinel
+    def _ok(*a, **kw):
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            returncode=0,
+            stdout="bind:/data\ntmpfs:/run\nbind:/etc/foo\n",
+            stderr="",
+        )
+    monkeypatch.setattr(docker_env.subprocess, "run", _ok)
+    actual = docker_env._container_bind_mounts("docker", "abc")
+    assert actual is not sentinel
+    assert actual == {"/data", "/etc/foo"}
+
+
 # ---- contract: fresh-create path picks up mounts added since boot ----
 
 def test_create_path_includes_volumes_added_to_config_after_boot(monkeypatch, tmp_path):
