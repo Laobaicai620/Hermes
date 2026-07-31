@@ -1926,19 +1926,37 @@ class CredentialPool:
                 normalized = _normalize_error_context(error_context)
                 reset_at = normalized.get("reset_at")
                 until = reset_at if reset_at is not None else time.time() + EXHAUSTED_TTL_429_SECONDS
-                updated_exhaustions = dict(entry.model_exhaustions or {})
-                updated_exhaustions[rotate_model] = {
+                bench = {
                     "until": until,
                     "status_code": 429,
                     "reason": normalized.get("reason"),
                     "reset_at": reset_at,
                 }
-                updated = replace(entry, model_exhaustions=updated_exhaustions)
-                self._replace_entry(entry, updated)
+                # The same key can back more than one pool entry (an explicit
+                # pool entry plus a ``model_config`` entry auto-seeded from
+                # ``model.api_key``).  Bench every entry sharing the failed
+                # key for this model, or model-aware rotation would reselect
+                # the same depleted key through its sibling entry.
+                failed_runtime_key = getattr(entry, "runtime_api_key", None)
+                targets = [entry]
+                if identity_supplied and failed_runtime_key:
+                    targets.extend(
+                        sibling
+                        for sibling in self._entries
+                        if sibling.id != entry.id
+                        and sibling.runtime_api_key == failed_runtime_key
+                    )
+                for target in targets:
+                    target_exhaustions = dict(target.model_exhaustions or {})
+                    target_exhaustions[rotate_model] = dict(bench)
+                    self._replace_entry(
+                        target, replace(target, model_exhaustions=target_exhaustions)
+                    )
                 self._persist()
+                sibling_note = f" (+{len(targets) - 1} sibling)" if len(targets) > 1 else ""
                 logger.info(
-                    "credential pool: marking %s model-limited for %s, rotating for that model",
-                    _label, rotate_model,
+                    "credential pool: marking %s model-limited for %s%s, rotating for that model",
+                    _label, rotate_model, sibling_note,
                 )
                 self._current_id = None
                 next_entry = self._select_unlocked(model=rotate_model)
