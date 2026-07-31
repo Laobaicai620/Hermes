@@ -2748,6 +2748,10 @@ class BasePlatformAdapter(ABC):
         self.config = config
         self.platform = platform
         self._message_handler: Optional[MessageHandler] = None
+        # Secondary multiplex adapters must stamp their owning profile before
+        # the active-session guard can queue an event without calling the
+        # profile wrapper. Profile routes may still override this fallback.
+        self._inbound_profile_name: Optional[str] = None
         # Optional gateway-supplied fan-out for platform-native emoji
         # reaction events (see ``set_reaction_handler``).
         self._reaction_handler: Optional[
@@ -3288,6 +3292,10 @@ class BasePlatformAdapter(ABC):
         an optional response string.
         """
         self._message_handler = handler
+
+    def set_inbound_profile_name(self, profile_name: Optional[str]) -> None:
+        """Set the fallback profile stamped at transport ingress."""
+        self._inbound_profile_name = profile_name or None
 
     def set_topic_recovery_fn(
         self,
@@ -5562,6 +5570,13 @@ class BasePlatformAdapter(ABC):
         if not self._message_handler:
             return
 
+        if (
+            getattr(event, "source", None) is not None
+            and not event.source.profile
+            and getattr(self, "_inbound_profile_name", None)
+        ):
+            event.source.profile = self._inbound_profile_name
+
         coerce_plaintext_gateway_command(event)
 
         # Rewrite ``event.source.thread_id`` via the installed recovery hook
@@ -6628,6 +6643,9 @@ class BasePlatformAdapter(ABC):
                     "Profile resolution failed for %s/%s, defaulting to active profile",
                     self.platform, chat_id, exc_info=True,
                 )
+
+        if not profile:
+            profile = getattr(self, "_inbound_profile_name", None)
 
         source = SessionSource(
             platform=self.platform,
