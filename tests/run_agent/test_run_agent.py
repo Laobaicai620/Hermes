@@ -3032,6 +3032,23 @@ class TestRunConversation:
         assert result["completed"] is True
         assert result["api_calls"] == 6  # 1 original + 5 retries
 
+    def test_truly_empty_response_retries_zero_skips_retries(self, agent):
+        """empty_response_retries=0 skips retries entirely: the empty response
+        falls straight through to the terminal empty path (one API call)."""
+        self._setup_agent(agent)
+        agent._empty_response_retries = 0
+        agent.base_url = "http://127.0.0.1:1234/v1"
+        empty_resp = _mock_response(content=None, finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [empty_resp]
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("answer me")
+        assert result["completed"] is True
+        assert result["api_calls"] == 1  # original only; 0 retries
+
     def test_truly_empty_response_succeeds_on_nudge(self, agent):
         """Model produces content after being nudged for empty response."""
         self._setup_agent(agent)
