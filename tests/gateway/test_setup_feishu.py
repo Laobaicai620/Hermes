@@ -277,3 +277,92 @@ class TestSetupFeishuAdapterIntegration:
             from plugins.platforms.feishu.adapter import FeishuAdapter
             adapter = FeishuAdapter(PlatformConfig())
             assert adapter._group_policy == "open"
+
+
+# ---------------------------------------------------------------------------
+# _is_connected checker tests
+# ---------------------------------------------------------------------------
+
+class TestFeishuIsConnected:
+    """Direct unit tests for _is_connected — the gateway picker's "configured"
+    status checker for Feishu. Verifies both config.extra and env-var paths,
+    with complete and incomplete credential pairs.
+    """
+
+    @staticmethod
+    def _make_config(extra: dict | None = None):
+        """Build a minimal PlatformConfig with the given extra dict."""
+        from gateway.config import PlatformConfig
+        return PlatformConfig(enabled=True, extra=extra or {})
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_empty_everything_not_connected(self):
+        """No extra, no env → not connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({})) is False
+
+    # -----------------------------------------------------------------------
+    # extra-backed path (YAML-configured Feishu)
+    # -----------------------------------------------------------------------
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_extra_only_app_id_not_connected(self):
+        """extra has app_id but no app_secret → not connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({"app_id": "test_123"})) is False
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_extra_only_app_secret_not_connected(self):
+        """extra has app_secret but no app_id → not connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({"app_secret": "sec_456"})) is False
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_extra_both_credentials_connected(self):
+        """extra has both app_id + app_secret → connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(
+            self._make_config({"app_id": "test_123", "app_secret": "sec_456"})
+        ) is True
+
+    # -----------------------------------------------------------------------
+    # env-backed path (hermes setup gateway → ~/.hermes/.env)
+    # -----------------------------------------------------------------------
+
+    @patch.dict(os.environ, {"FEISHU_APP_ID": "test_123"}, clear=True)
+    def test_env_only_app_id_not_connected(self):
+        """env has FEISHU_APP_ID but no FEISHU_APP_SECRET → not connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({})) is False
+
+    @patch.dict(os.environ, {"FEISHU_APP_SECRET": "sec_456"}, clear=True)
+    def test_env_only_app_secret_not_connected(self):
+        """env has FEISHU_APP_SECRET but no FEISHU_APP_ID → not connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({})) is False
+
+    @patch.dict(
+        os.environ,
+        {"FEISHU_APP_ID": "test_123", "FEISHU_APP_SECRET": "sec_456"},
+        clear=True,
+    )
+    def test_env_both_credentials_connected(self):
+        """env has both FEISHU_APP_ID + FEISHU_APP_SECRET → connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({})) is True
+
+    # -----------------------------------------------------------------------
+    # Mixed path (partial extra + partial env should combine to full pair)
+    # -----------------------------------------------------------------------
+
+    @patch.dict(os.environ, {"FEISHU_APP_SECRET": "sec_456"}, clear=True)
+    def test_mixed_app_id_from_extra_secret_from_env_connected(self):
+        """app_id from extra, app_secret from env → connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({"app_id": "test_123"})) is True
+
+    @patch.dict(os.environ, {"FEISHU_APP_ID": "test_123"}, clear=True)
+    def test_mixed_app_id_from_env_secret_from_extra_connected(self):
+        """app_id from env, app_secret from extra → connected."""
+        from plugins.platforms.feishu.adapter import _is_connected
+        assert _is_connected(self._make_config({"app_secret": "sec_456"})) is True

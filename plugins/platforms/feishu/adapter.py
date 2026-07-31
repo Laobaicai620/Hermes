@@ -5571,7 +5571,7 @@ def _apply_yaml_config(yaml_cfg: dict, feishu_cfg: dict) -> dict | None:
 
 
 def _is_connected(config) -> bool:
-    """Feishu is connected when app_id is configured.
+    """Feishu is connected when app_id + app_secret are present.
 
     Mirrors the legacy _PLATFORM_CONNECTED_CHECKERS[Platform.FEISHU] = lambda
     cfg: bool(app_id), with an env-var fallback so users who configure Feishu
@@ -5580,10 +5580,14 @@ def _is_connected(config) -> bool:
     synthetic ``PlatformConfig(enabled=True)`` whose ``extra`` is empty, so
     without the env fallback the picker always reports "not configured" even
     when ``FEISHU_APP_ID`` is set in ``.env``. Matches the DingTalk plugin's
-    pattern (see ``plugins/platforms/dingtalk/adapter.py::_is_connected``).
+    paired-credential pattern (see
+    ``plugins/platforms/dingtalk/adapter.py::_is_connected``).
     """
     extra = getattr(config, "extra", {}) or {}
-    return bool(extra.get("app_id") or os.getenv("FEISHU_APP_ID"))
+    return bool(
+        (extra.get("app_id") or os.getenv("FEISHU_APP_ID"))
+        and (extra.get("app_secret") or os.getenv("FEISHU_APP_SECRET"))
+    )
 
 
 def _build_adapter(config):
