@@ -727,6 +727,17 @@ def _run_review_in_thread(
             # _cached_system_prompt below.
             if not _routed:
                 _fork_kwargs["reasoning_config"] = getattr(agent, "reasoning_config", None)
+            # Inherit the parent's fallback provider chain so the review fork
+            # can recover from quota exhaustion / rate-limits exactly like the
+            # top-level agent and subagent forks do (delegate_tool.py passes
+            # the same parameter).  Without this the fork's _fallback_chain is
+            # empty, a hard-quota 429 on the review's model aborts instead of
+            # switching to the configured fallback — the same bug class as the
+            # main-conversation path this PR already fixes.  Applies on both
+            # the same-model (auto) and routed (explicit aux) paths: fallback
+            # is about resilience, not cache parity, so the ``not _routed``
+            # gate above does not apply here.
+            parent_fallback = getattr(agent, "_fallback_chain", None) or None
             review_agent = AIAgent(
                 model=_rt.get("model") or agent.model,
                 max_iterations=16,
@@ -742,6 +753,7 @@ def _run_review_in_thread(
                 enabled_toolsets=getattr(agent, "enabled_toolsets", None),
                 disabled_toolsets=getattr(agent, "disabled_toolsets", None),
                 skip_memory=True,
+                fallback_model=parent_fallback,
                 **_fork_kwargs,
             )
             review_agent._memory_write_origin = "background_review"

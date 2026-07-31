@@ -21,6 +21,9 @@ def _bare_agent() -> AIAgent:
     agent._memory_enabled = True
     agent._user_profile_enabled = False
     agent._cached_system_prompt = "test-cached-system-prompt"
+    agent._fallback_chain = [
+        {"provider": "copilot", "model": "gpt-5.6-luna"},
+    ]
     import datetime as _dt
     agent.session_start = _dt.datetime(2026, 1, 1, 12, 0, 0)
     agent._MEMORY_REVIEW_PROMPT = "review memory"
@@ -118,6 +121,89 @@ def test_background_review_fork_opts_out_of_session_finalization(monkeypatch):
 
     assert seen.get("end_session_on_close") is False
     assert seen.get("at_run_time") is False
+
+
+def test_background_review_fork_inherits_parent_fallback_chain(monkeypatch):
+    """The review fork must inherit the parent's fallback chain so a hard-quota
+    429 on the review's model switches to the configured fallback instead of
+    aborting.  Regression for the same bug class as the main-conversation
+    Z.AI hard-quota fallback path (sibling fork path: delegate_tool.py already
+    inherits _fallback_chain for subagents; background_review did not).
+    """
+    captured = {}
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            captured["init_kwargs"] = kwargs
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            pass
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True,
+    )
+
+    init_kwargs = captured.get("init_kwargs", {})
+    assert "fallback_model" in init_kwargs, "fallback_model not passed to review fork"
+    expected = [{"provider": "copilot", "model": "gpt-5.6-luna"}]
+    assert init_kwargs["fallback_model"] == expected, (
+        f"review fork fallback_model={init_kwargs['fallback_model']!r}, "
+        f"expected {expected!r}"
+    )
+
+
+def test_background_review_fork_fallback_none_when_parent_has_no_chain(monkeypatch):
+    """When the parent has no fallback chain, the review fork should pass
+    ``fallback_model=None`` (matching AIAgent's default) rather than crashing
+    or synthesizing an empty list.
+    """
+    captured = {}
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            captured["init_kwargs"] = kwargs
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            pass
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+    agent._fallback_chain = []  # no fallback configured
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True,
+    )
+
+    init_kwargs = captured.get("init_kwargs", {})
+    assert init_kwargs.get("fallback_model") is None, (
+        f"expected fallback_model=None when parent has no chain, got "
+        f"{init_kwargs.get('fallback_model')!r}"
+    )
 
 
 
