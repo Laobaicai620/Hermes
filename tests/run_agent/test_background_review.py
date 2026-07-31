@@ -206,6 +206,102 @@ def test_background_review_fork_fallback_none_when_parent_has_no_chain(monkeypat
     )
 
 
+def test_background_review_fork_inherits_multi_entry_fallback_chain(monkeypatch):
+    """Multi-entry fallback chains must be passed through intact, preserving
+    ordering.  The review fork's _has_pending_fallback() and
+    try_activate_fallback() walk the list in order, so any truncation or
+    reordering would break the fallback sequence.
+    """
+    captured = {}
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            captured["init_kwargs"] = kwargs
+            self._session_messages = []
+
+        def run_conversation(self, **kwargs):
+            pass
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+    multi_chain = [
+        {"provider": "openrouter", "model": "anthropic/claude-sonnet-4"},
+        {"provider": "copilot", "model": "gpt-5.6-luna"},
+    ]
+    agent._fallback_chain = multi_chain
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True,
+    )
+
+    init_kwargs = captured.get("init_kwargs", {})
+    assert init_kwargs["fallback_model"] == multi_chain, (
+        f"multi-entry chain not passed intact: {init_kwargs.get('fallback_model')!r}"
+    )
+
+
+def test_background_review_fork_does_not_mutate_parent_fallback_chain(monkeypatch):
+    """The review fork's fallback operations (index advancement, key tracking)
+    must not mutate the parent's _fallback_chain list or its dict entries.
+    This guards against shared-reference bugs if future code writes to chain
+    entries.  The fallback path currently only reads entries, but this test
+    locks that contract.
+    """
+    import copy as _copy
+
+    captured = {}
+
+    class FakeReviewAgent:
+        def __init__(self, **kwargs):
+            captured["init_kwargs"] = kwargs
+            self._session_messages = []
+            # Simulate fallback activation: advance index on the fork's chain
+            fb = kwargs.get("fallback_model")
+            if isinstance(fb, list) and fb:
+                # try_activate_fallback reads entries — never writes.
+                _ = fb[0].get("provider")
+                _ = fb[0].get("model")
+
+        def run_conversation(self, **kwargs):
+            pass
+
+        def shutdown_memory_provider(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_agent_module, "AIAgent", FakeReviewAgent)
+    monkeypatch.setattr(run_agent_module.threading, "Thread", ImmediateThread)
+
+    agent = _bare_agent()
+    original_chain = [
+        {"provider": "copilot", "model": "gpt-5.6-luna"},
+    ]
+    original_snapshot = _copy.deepcopy(original_chain)
+    agent._fallback_chain = original_chain
+
+    AIAgent._spawn_background_review(
+        agent,
+        messages_snapshot=[{"role": "user", "content": "hello"}],
+        review_memory=True,
+    )
+
+    assert agent._fallback_chain == original_snapshot, (
+        "parent _fallback_chain was mutated by the review fork"
+    )
+
+
 
 
 

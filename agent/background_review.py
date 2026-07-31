@@ -733,10 +733,22 @@ def _run_review_in_thread(
             # the same parameter).  Without this the fork's _fallback_chain is
             # empty, a hard-quota 429 on the review's model aborts instead of
             # switching to the configured fallback — the same bug class as the
-            # main-conversation path this PR already fixes.  Applies on both
-            # the same-model (auto) and routed (explicit aux) paths: fallback
-            # is about resilience, not cache parity, so the ``not _routed``
-            # gate above does not apply here.
+            # main-conversation path this PR already fixes.
+            #
+            # Applies on both the same-model (auto) and routed (explicit aux)
+            # paths.  Fallback is resilience, not cache parity: the ``not
+            # _routed`` gate above guards reasoning_config because a routed
+            # model may reject the parent's effort vocabulary — but a fallback
+            # entry is resolved independently by try_activate_fallback and
+            # skipped if its provider/model is not locally usable, so
+            # inheriting the parent's chain is always safe.  On the same-model
+            # path, fallback activation does break the warm-cache prefix (the
+            # fallback model can never reuse the primary's cache), but that is
+            # the correct tradeoff: losing one turn of cache warmth is better
+            # than the review silently aborting on every request until the
+            # quota window resets.  The chain is shared by reference with the
+            # parent, matching delegate_tool.py — the fallback path only reads
+            # entries (never mutates them), so sharing is safe.
             parent_fallback = getattr(agent, "_fallback_chain", None) or None
             review_agent = AIAgent(
                 model=_rt.get("model") or agent.model,
