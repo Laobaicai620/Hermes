@@ -5284,7 +5284,7 @@ def _mirror_subagent_to_child(event_type: str, payload: dict) -> None:
     # No window / closed → nothing to mirror; an upgraded session owns a real
     # native stream and mirroring on top would interleave two turns on one sid.
     # Either way drop state so a reopened window starts a fresh synthetic turn.
-    live = _find_live_session_by_key(child_key, live_session.get("profile_home"))
+    live = _find_live_session_by_key(child_key)
     if live is None or live[1].get("agent") is not None:
         with _child_mirrors_lock:
             _child_mirrors.pop(child_key, None)
