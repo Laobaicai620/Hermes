@@ -1740,3 +1740,82 @@ class TestGoogleChatStandaloneSend:
         assert kwargs["json"] == {"text": "hello cron"}
 
 
+
+
+# ===========================================================================
+# Per-user OAuth identity-key consistency (#75492)
+# ===========================================================================
+
+
+class TestOAuthIdentityKey:
+    """Per-user OAuth token identity-key consistency between write and read paths.
+
+    Regression tests for #75492: /setup-files stored the token under the
+    Chat resource name (``users/{id}``) while _send_file looked it up by
+    email, so the two keys never matched and native attachment delivery
+    failed permanently even after a successful authorization.
+    """
+
+    @pytest.mark.asyncio
+    async def test_setup_files_uses_email_not_resource_name(self, adapter):
+        """/setup-files must pass the sender's EMAIL to the token handler,
+        not the Chat resource name (``users/{id}``).  Before the fix the
+        write path read ``user_id_alt`` (resource name) instead of
+        ``user_id`` (email)."""
+        adapter._handle_setup_files_command = AsyncMock(return_value=True)
+        env = _make_chat_envelope(text="/setup-files start")
+        msg = env["chat"]["messagePayload"]["message"]
+        await adapter._dispatch_message(msg, env)
+        adapter._handle_setup_files_command.assert_awaited_once()
+        kwargs = adapter._handle_setup_files_command.call_args.kwargs
+        # user_id is the email; user_id_alt is the resource name.
+        assert kwargs["sender_email"] == "u@example.com"
+        assert kwargs["sender_email"] != "users/12345"
+
+    @pytest.mark.asyncio
+    async def test_setup_files_no_email_falls_back_to_resource_name(self, adapter):
+        """When Chat omits sender.email, the identity falls back to the
+        resource name — matching ``user_id=(sender_email or sender_name)``."""
+        adapter._handle_setup_files_command = AsyncMock(return_value=True)
+        env = _make_chat_envelope(text="/setup-files start", sender_email=None)
+        msg = env["chat"]["messagePayload"]["message"]
+        await adapter._dispatch_message(msg, env)
+        kwargs = adapter._handle_setup_files_command.call_args.kwargs
+        assert kwargs["sender_email"] == "users/12345"
+
+    def test_oauth_identity_key_helper_normalizes(self, adapter):
+        """Shared helper lowercases + strips, returning None for empty."""
+        assert adapter._oauth_identity_key("U@Example.COM") == "u@example.com"
+        assert adapter._oauth_identity_key("  spaces  ") == "spaces"
+        assert adapter._oauth_identity_key("users/12345") == "users/12345"
+        assert adapter._oauth_identity_key(None) is None
+        assert adapter._oauth_identity_key("") is None
+
+    @pytest.mark.asyncio
+    async def test_write_and_read_paths_produce_same_key(self, adapter):
+        """The write path (/setup-files) and the read path
+        (_last_sender_by_chat) must resolve to the SAME key for a given
+        sender so the token-file basename matches at both ends."""
+        # Read path: _build_message_event caches the sender identity.
+        env = _make_chat_envelope(text="hello")
+        msg = env["chat"]["messagePayload"]["message"]
+        await adapter._build_message_event(msg, env)
+        read_key = adapter._last_sender_by_chat["spaces/S"]
+        # Write path: _dispatch_message resolves the key for /setup-files.
+        adapter._handle_setup_files_command = AsyncMock(return_value=True)
+        env2 = _make_chat_envelope(text="/setup-files start")
+        msg2 = env2["chat"]["messagePayload"]["message"]
+        await adapter._dispatch_message(msg2, env2)
+        write_key = adapter._handle_setup_files_command.call_args.kwargs[
+            "sender_email"
+        ]
+        assert read_key == write_key == "u@example.com"
+
+    @pytest.mark.asyncio
+    async def test_read_path_falls_back_to_resource_name_no_email(self, adapter):
+        """When sender.email is absent, _last_sender_by_chat must still be
+        populated with the resource name (matching the write-path fallback)."""
+        env = _make_chat_envelope(text="hello", sender_email=None)
+        msg = env["chat"]["messagePayload"]["message"]
+        await adapter._build_message_event(msg, env)
+        assert adapter._last_sender_by_chat["spaces/S"] == "users/12345"
