@@ -1454,12 +1454,20 @@ def _get_compute_host_supervisor(cfg: dict | None = None):
         return _compute_host_supervisor
 
 
-def _compute_host_turn_frame(rid: str, sid: str, session: dict, text: Any) -> dict:
+def _compute_host_turn_frame(
+    rid: str,
+    sid: str,
+    session: dict,
+    text: Any,
+    *,
+    display_kind: str | None = None,
+    display_metadata: dict | None = None,
+) -> dict:
     with session["history_lock"]:
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
         attached_images = list(session.get("attached_images", []))
-    return {
+    frame = {
         "type": "turn.start",
         "sid": sid,
         "request_id": rid,
@@ -1476,6 +1484,10 @@ def _compute_host_turn_frame(rid: str, sid: str, session: dict, text: Any) -> di
         "source": _session_source(session),
         "attached_images": attached_images,
     }
+    if display_kind:
+        frame["display_kind"] = display_kind
+        frame["display_metadata"] = display_metadata
+    return frame
 
 
 def _metadata_mirror(session: dict | None) -> dict:
@@ -1545,9 +1557,24 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     _drain_queued_prompt(rid, sid, session)
 
 
-def _submit_prompt_to_compute_host(rid: str, sid: str, session: dict, text: Any) -> dict:
+def _submit_prompt_to_compute_host(
+    rid: str,
+    sid: str,
+    session: dict,
+    text: Any,
+    *,
+    display_kind: str | None = None,
+    display_metadata: dict | None = None,
+) -> dict:
     cfg = _load_dashboard_process_isolation_config()
-    frame = _compute_host_turn_frame(rid, sid, session, text)
+    frame = _compute_host_turn_frame(
+        rid,
+        sid,
+        session,
+        text,
+        display_kind=display_kind,
+        display_metadata=display_metadata,
+    )
 
     def _complete(done: dict) -> None:
         # submit_turn reports a synchronous pipe failure through the callback
@@ -6710,13 +6737,18 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
         if m.get("_row_id") is not None:
             msg["row_id"] = m["_row_id"]
         if role == "user":
-            invocation = _skill_scaffold_projection(content_text)
-            if invocation:
-                # Show the invocation, never the expanded skill body. The raw
-                # payload stays server-side: a rewind/regenerate re-sends the
-                # turn by ordinal, so no client needs it.
-                msg["text"] = invocation
-                msg["display_kind"] = "skill_invocation"
+            if m.get("display_kind") == "goal_resume":
+                msg["text"] = "/goal resume"
+            elif m.get("display_kind") == "goal_continue":
+                msg["text"] = "Continuing standing goal…"
+            else:
+                invocation = _skill_scaffold_projection(content_text)
+                if invocation:
+                    # Show the invocation, never the expanded skill body. The raw
+                    # payload stays server-side: a rewind/regenerate re-sends the
+                    # turn by ordinal, so no client needs it.
+                    msg["text"] = invocation
+                    msg["display_kind"] = "skill_invocation"
         if role == "assistant":
             for key in reasoning_keys:
                 if key in m and m.get(key) is not None:
@@ -7026,24 +7058,68 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
     return {"attempt": attempt, "interrupted_at": marker["started_at"]}
 
 
-def _enqueue_prompt(session: dict, text: Any, transport: Any) -> None:
+def _enqueue_prompt(
+    session: dict,
+    text: Any,
+    transport: Any,
+    *,
+    display_kind: str | None = None,
+    display_metadata: dict | None = None,
+) -> None:
     """Stash a message to run as the very next turn once the live one ends.
 
     Used when a prompt arrives mid-turn (see ``_handle_busy_submit``). A single
-    slot is kept; a second arrival is merged (lossless, mirroring the
-    consecutive-user merge in ``repair_message_sequence``) so nothing the user
-    typed is dropped. ``transport`` is pinned so the drained turn streams back to
-    the client that sent it even if the session transport is rebound meanwhile.
+    slot is kept; a second real-user arrival is merged losslessly. Synthetic
+    goal continuations never displace or merge into an older real-user prompt:
+    that turn wins and the active goal's post-turn hook will continue afterward.
+    ``transport`` is pinned so the drained turn streams back to its sender.
     """
     existing = session.get("queued_prompt")
-    if (
-        existing
-        and isinstance(existing.get("text"), str)
-        and isinstance(text, str)
-    ):
-        prev = existing["text"]
-        text = f"{prev}\n\n{text}" if prev and text else (prev or text)
-    session["queued_prompt"] = {"text": text, "transport": transport}
+    if existing:
+        existing_kind = existing.get("display_kind")
+        if display_kind in {"goal_resume", "goal_continue"}:
+            return
+        if existing_kind in {"goal_resume", "goal_continue"}:
+            existing = None
+        elif isinstance(existing.get("text"), str) and isinstance(text, str):
+            prev = existing["text"]
+            text = f"{prev}\n\n{text}" if prev and text else (prev or text)
+    queued_prompt = {"text": text, "transport": transport}
+    if display_kind:
+        queued_prompt["display_kind"] = display_kind
+        queued_prompt["display_metadata"] = display_metadata
+    session["queued_prompt"] = queued_prompt
+
+
+def _clear_queued_goal_continuations(session: dict) -> bool:
+    """Drop only synthetic goal work from the TUI's next-turn slot."""
+    with session["history_lock"]:
+        queued = session.get("queued_prompt")
+        if not isinstance(queued, dict):
+            return False
+        text = _coerce_message_text(queued.get("text"))
+        if queued.get("display_kind") not in {"goal_resume", "goal_continue"} and not text.startswith(
+            "[Continuing toward your standing goal]\nGoal:"
+        ):
+            return False
+        session["queued_prompt"] = None
+        return True
+
+
+def _goal_continuation_active(session: dict, prompt: Any = None) -> bool:
+    """Best-effort fresh state check before running synthetic goal work."""
+    session_key = str(session.get("session_key") or "")
+    if not session_key:
+        return False
+    try:
+        from hermes_cli.goals import GoalManager
+
+        mgr = GoalManager(session_id=session_key)
+        return mgr.is_active() and (
+            prompt is None or mgr.next_continuation_prompt() == prompt
+        )
+    except Exception:
+        return False
 
 
 def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
@@ -7082,7 +7158,15 @@ def _interrupt_busy_session(sid: str, session: dict, agent: Any) -> None:
 
 
 def _handle_busy_submit(
-    rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False
+    rid,
+    sid: str,
+    session: dict,
+    text: Any,
+    transport: Any,
+    queued: bool = False,
+    *,
+    display_kind: str | None = None,
+    display_metadata: dict | None = None,
 ) -> dict | None:
     """Apply the ``display.busy_input_mode`` policy to a prompt that lands while
     a turn is in flight, instead of rejecting it with ``session busy``.
@@ -7103,7 +7187,11 @@ def _handle_busy_submit(
     unwinding the turn) redirected the live turn with next-turn text — queue
     semantics betrayed by a millisecond race the user can't see.
     """
-    mode = "queue" if queued else _load_busy_input_mode()
+    mode = (
+        "queue"
+        if queued or display_kind in {"goal_resume", "goal_continue"}
+        else _load_busy_input_mode()
+    )
     agent = session.get("agent")
     with session["history_lock"]:
         if not session.get("running"):
@@ -7145,7 +7233,13 @@ def _handle_busy_submit(
     with session["history_lock"]:
         if not session.get("running"):
             return None
-        _enqueue_prompt(session, text, transport)
+        _enqueue_prompt(
+            session,
+            text,
+            transport,
+            display_kind=display_kind,
+            display_metadata=display_metadata,
+        )
         session["last_active"] = time.time()
 
     if mode != "queue":
@@ -7168,9 +7262,29 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         session["running"] = True
         if queued.get("transport") is not None:
             session["transport"] = queued["transport"]
+    queued_text = _coerce_message_text(queued.get("text"))
+    is_goal_continuation = queued.get("display_kind") in {
+        "goal_resume",
+        "goal_continue",
+    } or queued_text.startswith("[Continuing toward your standing goal]\nGoal:")
+    if is_goal_continuation and not _goal_continuation_active(session, queued.get("text")):
+        with session["history_lock"]:
+            session["running"] = False
+            _clear_inflight_turn(session)
+        return False
     try:
         if _session_uses_compute_host(session):
-            resp = _submit_prompt_to_compute_host(rid, sid, session, queued["text"])
+            if queued.get("display_kind"):
+                resp = _submit_prompt_to_compute_host(
+                    rid,
+                    sid,
+                    session,
+                    queued["text"],
+                    display_kind=queued.get("display_kind"),
+                    display_metadata=queued.get("display_metadata"),
+                )
+            else:
+                resp = _submit_prompt_to_compute_host(rid, sid, session, queued["text"])
             if resp.get("error"):
                 message = str(((resp.get("error") or {}).get("message")) or "queued prompt failed")
                 with session["history_lock"]:
@@ -7178,7 +7292,17 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
                     _clear_inflight_turn(session)
                 _emit("error", sid, {"message": message})
         else:
-            _run_prompt_submit(rid, sid, session, queued["text"])
+            if queued.get("display_kind"):
+                _run_prompt_submit(
+                    rid,
+                    sid,
+                    session,
+                    queued["text"],
+                    display_kind=queued.get("display_kind"),
+                    display_metadata=queued.get("display_metadata"),
+                )
+            else:
+                _run_prompt_submit(rid, sid, session, queued["text"])
     except Exception as exc:
         print(
             f"[tui_gateway] queued prompt dispatch failed: "
@@ -7267,7 +7391,13 @@ def _queued_prompt_snapshot(session: dict) -> dict | None:
     queued = session.get("queued_prompt")
     if not isinstance(queued, dict):
         return None
-    user = _inflight_text(queued.get("text"))
+    display_kind = queued.get("display_kind")
+    if display_kind == "goal_resume":
+        user = "/goal resume"
+    elif display_kind == "goal_continue":
+        user = "Continuing standing goal…"
+    else:
+        user = _inflight_text(queued.get("text"))
     return {"user": user} if user else None
 
 
@@ -8963,6 +9093,13 @@ def _run_prompt_submit(
     rid, sid: str, session: dict, text: Any, *, display_kind: str | None = None,
     display_metadata: dict | None = None,
 ) -> None:
+    if display_kind in {"goal_resume", "goal_continue"} and not _goal_continuation_active(
+        session, text
+    ):
+        with session["history_lock"]:
+            session["running"] = False
+            _clear_inflight_turn(session)
+        return
     with session["history_lock"]:
         history = list(session["history"])
         history_version = int(session.get("history_version", 0))
@@ -9673,7 +9810,14 @@ def _run_prompt_submit(
                 session["running"] = True
             try:
                 _emit("message.start", sid)
-                _run_prompt_submit(rid, sid, session, goal_followup)
+                _run_prompt_submit(
+                    rid,
+                    sid,
+                    session,
+                    goal_followup,
+                    display_kind="goal_continue",
+                    display_metadata={"display_text": "Continuing standing goal…"},
+                )
             except Exception as _cont_exc:
                 print(
                     f"[tui_gateway] goal continuation dispatch failed: "
