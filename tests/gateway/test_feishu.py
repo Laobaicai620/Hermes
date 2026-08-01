@@ -1349,12 +1349,21 @@ class TestAdapterBehavior(unittest.TestCase):
                 )
 
         class _MessageAPI:
+            def __init__(self):
+                self.create_count = 0
+
             def create(self, request):
+                self.create_count += 1
                 calls.append(("create", request))
+                if self.create_count == 1:
+                    return SimpleNamespace(
+                        success=lambda: False,
+                        code=99992402,
+                        msg="field validation failed",
+                    )
                 return SimpleNamespace(
-                    success=lambda: False,
-                    code=99992402,
-                    msg="field validation failed",
+                    success=lambda: True,
+                    data=SimpleNamespace(message_id="om_fallback_ok"),
                 )
 
             def reply(self, request):
@@ -1396,9 +1405,95 @@ class TestAdapterBehavior(unittest.TestCase):
         finally:
             os.unlink(file_path)
 
-        # list returned no anchor → final attempt is a plain chat_id create
+        # list returned no anchor → final attempt is a plain chat_id create,
+        # which now succeeds
         self.assertEqual(calls[-1][0], "create")
         self.assertEqual(calls[-1][1].request_body.receive_id, "oc_chat")
+        self.assertTrue(result.success, result.error)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_send_document_caption_thread_99992402_retries_via_reply_api(self):
+        """Captioned file/media sends (post payload with media tag) into a
+        thread must get the same 99992402 recovery as plain file sends."""
+        from gateway.config import PlatformConfig
+        from plugins.platforms.feishu.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        calls = []
+
+        class _FileAPI:
+            def create(self, request):
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(file_key="file_123"),
+                )
+
+        class _MessageAPI:
+            def create(self, request):
+                calls.append(("create", request))
+                return SimpleNamespace(
+                    success=lambda: False,
+                    code=99992402,
+                    msg="field validation failed",
+                )
+
+            def reply(self, request):
+                calls.append(("reply", request))
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(message_id="om_caption_replied"),
+                )
+
+            def list(self, request):
+                calls.append(("list", request))
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(
+                        items=[SimpleNamespace(message_id="om_last_in_thread")]
+                    ),
+                )
+
+        adapter._client = SimpleNamespace(
+            im=SimpleNamespace(
+                v1=SimpleNamespace(
+                    file=_FileAPI(),
+                    message=_MessageAPI(),
+                )
+            )
+        )
+
+        async def _direct(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with tempfile.NamedTemporaryFile("wb", suffix=".js", delete=False) as tmp:
+            tmp.write(b"// test script")
+            file_path = tmp.name
+
+        try:
+            with patch("plugins.platforms.feishu.adapter.asyncio.to_thread", side_effect=_direct):
+                result = asyncio.run(
+                    adapter.send_document(
+                        chat_id="oc_chat",
+                        file_path=file_path,
+                        caption="see the file",
+                        metadata={"thread_id": "omt-thread"},
+                    )
+                )
+        finally:
+            os.unlink(file_path)
+
+        self.assertTrue(result.success, result.error)
+        # First attempt: post create with thread_id as receive_id (the broken path)
+        self.assertEqual(calls[0][0], "create")
+        self.assertEqual(calls[0][1].request_body.msg_type, "post")
+        self.assertEqual(calls[0][1].request_body.receive_id, "omt-thread")
+        # Then list the thread to find an anchor message
+        self.assertEqual(calls[1][0], "list")
+        # Then reply anchored inside the thread, still as post
+        self.assertEqual(calls[2][0], "reply")
+        self.assertEqual(calls[2][1].request_body.msg_type, "post")
+        self.assertEqual(calls[2][1].message_id, "om_last_in_thread")
+        self.assertTrue(calls[2][1].request_body.reply_in_thread)
 
 
     @patch.dict(os.environ, {}, clear=True)
