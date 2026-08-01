@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 from collections import defaultdict
 from contextlib import suppress
 from typing import Callable, Dict, List, Optional, Any, Tuple
@@ -2919,6 +2920,25 @@ class DiscordAdapter(BasePlatformAdapter):
                 thread_id = metadata["thread_id"]
             nonconversational = _metadata_marks_nonconversational(metadata)
             final_delivery = bool(metadata and metadata.get("notify"))
+            if not (content or "").strip():
+                logger.warning(
+                    "[%s] Dropped empty message to chat=%s (caller bug). Call site:\n%s",
+                    self.name,
+                    chat_id,
+                    "".join(traceback.format_stack(limit=12)[:-1]),
+                )
+                result = SendResult(
+                    success=False,
+                    error="Refusing to send empty message",
+                )
+                await asyncio.to_thread(
+                    self._record_discord_response,
+                    reply_to=reply_to,
+                    result=result,
+                    content=content,
+                    final=final_delivery,
+                )
+                return result
 
             if thread_id:
                 # Fetch the thread directly — threads are addressed by their own ID.
