@@ -157,3 +157,22 @@ const REFERENCE_PATTERN = /@(file|folder|url|image|tool|line|terminal|session):(
 export function referenceRe(): RegExp {
   return new RegExp(REFERENCE_PATTERN.source, 'g')
 }
+
+/** Remove optional wire-format quotes while preserving every character in the value. */
+export function unquoteReferenceValue(raw: string): string {
+  if (raw.length < 2) {
+    return raw
+  }
+
+  const head = raw[0]
+  const tail = raw[raw.length - 1]
+
+  return (head === '`' && tail === '`') || (head === '"' && tail === '"') || (head === "'" && tail === "'")
+    ? raw.slice(1, -1)
+    : raw
+}
+
+/** Remove optional wire-format quotes and terminal prose punctuation from a reference value. */
+export function unwrapReferenceValue(raw: string): string {
+  return unquoteReferenceValue(raw).replace(/[,.;!?]+$/, '')
+}
