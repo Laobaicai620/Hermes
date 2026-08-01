@@ -263,6 +263,58 @@ class TestOrphanedPipeReconciliation:
         except (ProcessLookupError, PermissionError):
             pass
 
+    def test_reconcile_prompt_with_live_reader_thread(self, registry):
+        """poll()/wait() return promptly even with a real reader thread running.
+
+        The two tests above skip the concurrent-reader race on purpose
+        ("We don't start a reader thread"). This one starts the real
+        ``_reader_loop`` and asserts that ``_reconcile_local_exit``'s
+        non-blocking ``stdout.read()`` is not stalled by the reader holding
+        the buffered-stream lock — the case raised in the #34711 review and
+        resolved by the select()-based reader (commit 9e4492fd7).
+        """
+        proc = subprocess.Popen(
+            ["sh", "-c", "( sleep 30 ) & disown; exit 0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            preexec_fn=os.setsid,
+        )
+
+        s = _make_session(sid="proc_orphan_live_reader")
+        s.process = proc
+        s.pid = proc.pid
+        registry._running[s.id] = s
+
+        # Start the REAL reader thread — the case the #17327 tests skip.
+        reader = threading.Thread(target=registry._reader_loop, args=(s,), daemon=True)
+        reader.start()
+
+        assert _wait_until(lambda: proc.poll() is not None, timeout=5.0), (
+            "Direct child should exit while the descendant holds stdout open"
+        )
+
+        start = time.monotonic()
+        result = registry.poll(s.id)
+        elapsed = time.monotonic() - start
+        assert result["status"] == "exited", result
+        assert elapsed < 3.0, (
+            f"poll() blocked {elapsed:.1f}s with a live reader thread — "
+            "buffered-reader-lock race is back (regression of 9e4492fd7)."
+        )
+
+        start = time.monotonic()
+        result = registry.wait(s.id, timeout=10)
+        elapsed = time.monotonic() - start
+        assert result["status"] == "exited", result
+        assert elapsed < 3.0, (
+            f"wait() blocked {elapsed:.1f}s with a live reader thread"
+        )
+
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        reader.join(timeout=2.0)
     def test_wait_wakes_when_session_moves_to_finished(self, registry):
         """wait() should not sleep for the old 1s polling tick after exit."""
         s = _make_session(sid="proc_wait_event", output="done")
