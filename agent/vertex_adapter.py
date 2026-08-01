@@ -366,10 +366,17 @@ def discover_vertex_models(
         f"https://{host}/v1/projects/{project_id}/locations/{region}"
         "/publishers/google/models"
     )
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    # Use x-goog-api-key for Express Mode API keys and Authorization Bearer for OAuth2 tokens
+    if api_key.startswith("AIza") or (has_vertex_api_key() and not api_key.startswith("ya29.")):
+        headers = {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+    else:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
 
     try:
         req = urllib.request.Request(url, headers=headers, method="GET")
