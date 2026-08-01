@@ -5354,6 +5354,12 @@ class TurnRunner:
                         effective_session_id,
                         title,
                     )
+                elif self._runner._adapter_supports_session_title_propagation(ctx.source):
+                    maybe_auto_title_kwargs["title_callback"] = lambda title: self._runner._schedule_adapter_session_title_propagation(
+                        ctx.source,
+                        effective_session_id,
+                        title,
+                    )
                 maybe_auto_title(
                     getattr(self._runner._session_db, "_db", self._runner._session_db),
                     effective_session_id,
@@ -18993,6 +18999,95 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 fut.result()
             except Exception:
                 logger.debug("Discord semantic thread rename failed", exc_info=True)
+
+        future.add_done_callback(_log_rename_failure)
+
+    def _adapter_supports_session_title_propagation(
+        self,
+        source: SessionSource,
+    ) -> bool:
+        """Return whether the source adapter exposes the optional title hook."""
+        adapter = self._adapter_for_source(source)
+        if adapter is None:
+            return False
+        # Static lookup keeps permissive mocks from inventing the hook while
+        # still allowing adapters to install a concrete per-instance callback.
+        return callable(
+            inspect.getattr_static(adapter, "on_session_title_changed", None)
+        )
+
+    async def _propagate_session_title_to_adapter(
+        self,
+        source: SessionSource,
+        session_id: str,
+        title: str,
+    ) -> None:
+        """Best-effort title propagation through an adapter's optional hook."""
+        if not title or not self._adapter_supports_session_title_propagation(source):
+            return
+        try:
+            current_entry = await self.async_session_store.get_or_create_session(source)
+        except Exception:
+            logger.debug(
+                "Could not validate current session before adapter title propagation",
+                exc_info=True,
+            )
+            return
+        if str(getattr(current_entry, "session_id", "")) != str(session_id):
+            return
+        adapter = self._adapter_for_source(source)
+        if adapter is None:
+            return
+        title_hook = getattr(adapter, "on_session_title_changed", None)
+        if not callable(title_hook):
+            return
+        try:
+            result = title_hook(source, title)
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            logger.debug(
+                "Adapter session-title propagation failed",
+                exc_info=True,
+            )
+
+    def _schedule_adapter_session_title_propagation(
+        self,
+        source: SessionSource,
+        session_id: str,
+        title: str,
+    ) -> None:
+        """Schedule an optional adapter title hook from any caller thread."""
+        if not title or not self._adapter_supports_session_title_propagation(source):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = getattr(self, "_gateway_loop", None)
+        if loop is None or loop.is_closed():
+            return
+        try:
+            copied_source = dataclasses.replace(source)
+        except Exception:
+            copied_source = source
+        future = safe_schedule_threadsafe(
+            self._propagate_session_title_to_adapter(
+                copied_source,
+                session_id,
+                title,
+            ),
+            loop,
+            logger=logger,
+            log_message="Adapter session-title propagation failed to schedule",
+        )
+        if future is None:
+            return
+
+        def _log_rename_failure(fut) -> None:
+            try:
+                fut.result()
+            except Exception:
+                logger.debug("Adapter session-title propagation failed", exc_info=True)
 
         future.add_done_callback(_log_rename_failure)
 

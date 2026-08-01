@@ -4282,10 +4282,21 @@ class GatewaySlashCommandsMixin:
                     )
                     if callable(schedule_rename):
                         try:
-                            await asyncio.to_thread(schedule_rename, source, session_id, sanitized)
+                            schedule_rename(source, session_id, sanitized)
                         except Exception:
                             logger.debug(
                                 "Failed to rename Telegram topic from /title",
+                                exc_info=True,
+                            )
+                    schedule_adapter_title = getattr(
+                        self, "_schedule_adapter_session_title_propagation", None
+                    )
+                    if callable(schedule_adapter_title):
+                        try:
+                            schedule_adapter_title(source, session_id, sanitized)
+                        except Exception:
+                            logger.debug(
+                                "Failed to propagate /title through platform adapter",
                                 exc_info=True,
                             )
                     return t("gateway.title.set_to", title=sanitized)
