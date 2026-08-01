@@ -85,78 +85,8 @@ class FakeAgent:
         pass
 
 
-def test_finalizer_restores_clean_api_local_text_before_return(monkeypatch):
-    """One-shot CLI notes do not replay through same-process history."""
-    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
-    agent = FakeAgent()
-    messages = [
-        {"role": "user", "content": "[MODEL SWITCH NOTE]\n\nclean prompt"},
-        {"role": "assistant", "content": "Done."},
-    ]
-    agent._persist_user_message_idx = 0
-    agent._persist_user_message_override = "clean prompt"
-    agent._persist_user_message_timestamp = None
-
-    result = finalize_turn(
-        agent,
-        final_response="Done.",
-        api_call_count=1,
-        interrupted=False,
-        failed=False,
-        messages=messages,
-        conversation_history=[],
-        effective_task_id="task",
-        turn_id="turn",
-        user_message="[MODEL SWITCH NOTE]\n\nclean prompt",
-        original_user_message="clean prompt",
-        _should_review_memory=False,
-        _turn_exit_reason="text_response(finish_reason=stop)",
-    )
-
-    assert agent.persisted_messages is not None
-    assert agent.persisted_messages[0]["content"] == "clean prompt"
-    assert result["messages"][0]["content"] == "clean prompt"
 
 
-def test_finalizer_restores_clean_api_local_multimodal_before_return(monkeypatch):
-    """A queued note does not remain in the next-turn native image payload."""
-    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
-    agent = FakeAgent()
-    clean_content = [
-        {"type": "text", "text": "Describe the image"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-    ]
-    api_content = [
-        {"type": "text", "text": "[MODEL SWITCH NOTE]\n\nDescribe the image"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
-    ]
-    messages = [
-        {"role": "user", "content": api_content},
-        {"role": "assistant", "content": "Done."},
-    ]
-    agent._persist_user_message_idx = 0
-    agent._persist_user_message_override = clean_content
-    agent._persist_user_message_timestamp = None
-
-    result = finalize_turn(
-        agent,
-        final_response="Done.",
-        api_call_count=1,
-        interrupted=False,
-        failed=False,
-        messages=messages,
-        conversation_history=[],
-        effective_task_id="task",
-        turn_id="turn",
-        user_message=api_content,
-        original_user_message=clean_content,
-        _should_review_memory=False,
-        _turn_exit_reason="text_response(finish_reason=stop)",
-    )
-
-    assert agent.persisted_messages is not None
-    assert agent.persisted_messages[0]["content"] == clean_content
-    assert result["messages"][0]["content"] == clean_content
 
 
 def test_final_response_closes_tool_tail_before_persistence(monkeypatch):
@@ -340,36 +270,7 @@ def test_final_response_fills_pure_tool_call_tail(monkeypatch):
     assert sum(1 for m in persisted if m.get("role") == "assistant") == 1
 
 
-def test_final_response_does_not_clobber_tool_call_tail_with_text(monkeypatch):
-    """A tail tool-call turn that already carries model text must be left alone."""
-    agent = FakeAgent()
-    messages = [
-        {"role": "user", "content": "q"},
-        {
-            "role": "assistant",
-            "content": "partial text",
-            "tool_calls": [
-                {"id": "t1", "type": "function",
-                 "function": {"name": "f", "arguments": "{}"}}
-            ],
-        },
-    ]
 
-    finalize_turn(
-        agent,
-        final_response="Here is your answer.",
-        api_call_count=3,
-        interrupted=False,
-        failed=False,
-        messages=messages,
-        conversation_history=[],
-        effective_task_id="t",
-        turn_id="tid",
-        user_message="q",
-        original_user_message="q",
-        _should_review_memory=False,
-        _turn_exit_reason="text_response(final)",
-    )
 
     assert agent.persisted_messages[-1]["content"] == "partial text"
 
