@@ -40,7 +40,7 @@ jobs:
     # a skills-index PR that doesn't touch website/** paths and so
     # doesn't auto-deploy via the deploy-docs path.
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: arc-runner-set
     timeout-minutes: 30
     steps:
       - name: Trigger Vercel Deploy
@@ -48,13 +48,44 @@ jobs:
 
   deploy-docs:
     if: github.repository == 'NousResearch/hermes-agent'
-    runs-on: ubuntu-latest
+    runs-on: arc-runner-set
     timeout-minutes: 30
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: Seed git objects from the node-local mirror
+        # The GKE runner nodes keep a bare mirror of this repo on local disk
+        # (hermes-agent-ci-infra k8s/git-mirror-daemonset.yaml). Pointing a fresh
+        # .git at it via alternates makes the checkout below resolve nearly every
+        # object locally — ~1MB fetched instead of ~61MB. That matters because ~40
+        # pods check out at once and saturate the pool's egress; measured on a
+        # seeded node, 4-6s vs 7-17s for the same shallow checkout.
+        #
+        # actions/checkout is unmodified: it reuses an existing .git when the fetch
+        # URL matches (git-directory-helper.ts prepareExistingDirectory), so this
+        # survives into the real checkout.
+        shell: bash
+        run: |
+          set -euo pipefail
+          MIRROR=/mnt/git-mirror/hermes-agent.git
+          # Absent on ubuntu-latest, the arm64 pool, and any node whose mirror has
+          # not seeded yet. Never fail a job over it — a normal checkout follows.
+          if [ ! -d "$MIRROR/objects" ]; then
+            echo "::notice::no node mirror, using a normal checkout"; exit 0
+          fi
+          # Written by the DaemonSet as root, jobs run as uid 1001; git refuses a
+          # repo owned by another user regardless of file permissions.
+          git config --global --add safe.directory "$MIRROR"
+          if ! git -C "$MIRROR" rev-parse --git-dir >/dev/null 2>&1; then
+            echo "::warning::node mirror unreadable, using a normal checkout"; exit 0
+          fi
+          if [ -d "$GITHUB_WORKSPACE/.git" ]; then exit 0; fi
+          git init --quiet "$GITHUB_WORKSPACE"
+          echo "$MIRROR/objects" > "$GITHUB_WORKSPACE/.git/objects/info/alternates"
+          echo "::notice::seeded git alternates from $MIRROR"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Get GitHub App token
         id: app-token
@@ -63,13 +94,28 @@ jobs:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+      # Node 22 is baked into nousresearch/nous-gke-runner (see
+      # hermes-agent-ci-infra runner/Dockerfile, which pins NodeSource 22 and
+      # asserts `node --version | grep -q '^v22\.'` at build time). Every
+      # setup-node call site here asked for exactly node-version: 22 with no
+      # caching or registry config, so the step only re-downloaded a toolchain
+      # the image already ships.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: npm-cache
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: website/package-lock.json
+          path: website/node_modules
+          # node22: native builds + engine checks are node-major-specific;
+          # keep the key in sync with setup-node's node-version above.
+          key: node-modules-cache-node22-${{ hashFiles('website/package-lock.json') }}
 
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+      - name: Install website dependencies
+        uses: ./.github/actions/retry
+        with:
+          command: npm ci
+          working-directory: website
+        if: steps.npm-cache.outputs.cache-hit != 'true'
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.11'
 
@@ -160,12 +206,6 @@ jobs:
       - name: Regenerate per-skill docs pages + catalogs
         run: python3 website/scripts/generate-skill-docs.py
 
-      - name: Install dependencies
-        uses: ./.github/actions/retry
-        with:
-          command: npm ci
-          working-directory: website
-
       - name: Build Docusaurus
         run: npm run build
         working-directory: website
@@ -186,10 +226,10 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa  # v3
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: _site
 
       - name: Deploy to GitHub Pages
         id: deploy
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e  # v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

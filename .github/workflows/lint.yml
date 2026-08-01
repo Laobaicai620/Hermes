@@ -30,21 +30,80 @@ jobs:
   lint-diff:
     name: ruff + ty diff
     if: inputs.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    # Small runner: ruff/ty are cheap; the job is mostly checkout.
+    runs-on: arc-runner-small
     timeout-minutes: 10
     steps:
+      - name: Seed git objects from the node-local mirror
+        # The GKE runner nodes keep a bare mirror of this repo on local disk
+        # (hermes-agent-ci-infra k8s/git-mirror-daemonset.yaml). Pointing a fresh
+        # .git at it via alternates makes the checkout below resolve nearly every
+        # object locally — ~1MB fetched instead of ~61MB. That matters because ~40
+        # pods check out at once and saturate the pool's egress.
+        #
+        # It matters doubly with fetch-depth: 0 — an unshallow fetch with no mirror
+        # is the worst case of all (measured 117s on a 1Gi pod). With the mirror the
+        # history is already on local disk.
+        #
+        # actions/checkout is unmodified: it reuses an existing .git when the fetch
+        # URL matches (git-directory-helper.ts prepareExistingDirectory).
+        shell: bash
+        run: |
+          set -euo pipefail
+          MIRROR=/mnt/git-mirror/hermes-agent.git
+          if [ ! -d "$MIRROR/objects" ]; then
+            echo "::notice::no node mirror, using a normal checkout"; exit 0
+          fi
+          git config --global --add safe.directory "$MIRROR"
+          if ! git -C "$MIRROR" rev-parse --git-dir >/dev/null 2>&1; then
+            echo "::warning::node mirror unreadable, using a normal checkout"; exit 0
+          fi
+          if [ -d "$GITHUB_WORKSPACE/.git" ]; then exit 0; fi
+          git init --quiet "$GITHUB_WORKSPACE"
+          echo "$MIRROR/objects" > "$GITHUB_WORKSPACE/.git/objects/info/alternates"
+          echo "::notice::seeded git alternates from $MIRROR"
+
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0 # need full history for merge-base + worktree
+          # NOT fetch-depth: 0. This job needs the base commit's tree (it runs
+          # ruff/ty inside a worktree at that SHA) plus enough history to
+          # resolve a merge base — it does not need all 19k commits or all
+          # 1400 branches.
+          #
+          # fetch-depth: 0 makes actions/checkout fetch every ref: the last
+          # run logged 1401 "new branch" lines and spent 76s here, against
+          # 3-6s for the shallow jobs on the same node with the same mirror.
+          # The node-local mirror supplies the objects cheaply, but ref
+          # negotiation across 1400 branches is its own cost and the mirror
+          # does nothing for it.
+          #
+          # The targeted deepen below gets the same capability in ~8s / 83MB
+          # instead of ~33s / 419MB (measured against this PR's branch).
+          fetch-depth: 1
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
-        with:
-          # Pinned: unpinned setup-uv fetches a 'latest' manifest from
-          # raw.githubusercontent.com every job; transient fetch failures
-          # fail the job (2026-07-28 incident). Keep in sync with tests.yml.
-          version: "0.9.28"
+      - name: Deepen to the merge base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          # On push events there is no PR payload; HEAD~1 is the comparison
+          # point and a depth-2 history covers it.
+          if [ -z "${BASE_SHA:-}" ]; then
+            git fetch --deepen=1 -q || true
+            exit 0
+          fi
+          # Fetch the base commit itself, then deepen both sides until their
+          # histories connect. 50 is comfortably more than the usual PR depth;
+          # if a branch is older than that the merge-base step below fails
+          # loudly rather than silently diffing against the wrong commit.
+          git fetch --depth=1 origin "$BASE_SHA" -q
+          git fetch --deepen=50 origin "$BASE_SHA" -q || true
+          git fetch --deepen=50 -q || true
+
+      # uv and CPython 3.11 are baked into the nousresearch/nous-gke-runner
+      # image (hermes-agent-ci-infra runner/Dockerfile) — no setup-uv, no
+      # `uv python install`.
 
       - name: Install ruff + ty
         uses: ./.github/actions/retry
@@ -53,12 +112,18 @@ jobs:
 
       - name: Determine base ref
         id: base
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           # For PRs, diff against the merge base with the target branch.
           # For pushes to main, diff against the previous commit on main.
+          #
+          # Uses the event payload's base SHA rather than `origin/<base_ref>`:
+          # the shallow checkout above never creates that remote-tracking
+          # ref, and the payload gives us the commit directly.
           if [ "${{ inputs.event_name }}" = "pull_request" ]; then
-            BASE_SHA=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
-            BASE_REF="origin/${{ github.base_ref }}"
+            BASE_SHA=$(git merge-base "$PR_BASE_SHA" HEAD)
+            BASE_REF="${{ github.base_ref }}"
           else
             BASE_SHA=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
             BASE_REF="HEAD~1"
@@ -108,7 +173,7 @@ jobs:
         env:
           HEAD_REF: ${{ inputs.event_name == 'pull_request' && github.head_ref || github.ref_name }}
         run: |
-          python scripts/lint_diff.py \
+          python3 scripts/lint_diff.py \
             --base-ruff .lint-reports/base/ruff.json \
             --head-ruff .lint-reports/head/ruff.json \
             --base-ty   .lint-reports/base/ty.json \
@@ -126,19 +191,16 @@ jobs:
     # ``lint-diff`` job above runs independently so reviewers still get
     # the diff comment even when enforcement fails.
     name: ruff enforcement (blocking)
-    runs-on: ubuntu-latest
+    # Small runner: ruff/ty are cheap; the job is mostly checkout.
+    runs-on: arc-runner-small
     timeout-minutes: 5
     steps:
       - name: Checkout code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
-        with:
-          # Pinned: unpinned setup-uv fetches a 'latest' manifest from
-          # raw.githubusercontent.com every job; transient fetch failures
-          # fail the job (2026-07-28 incident). Keep in sync with tests.yml.
-          version: "0.9.28"
+      # uv and CPython 3.11 are baked into the nousresearch/nous-gke-runner
+      # image (hermes-agent-ci-infra runner/Dockerfile) — no setup-uv, no
+      # `uv python install`.
 
       - name: Install ruff
         uses: ./.github/actions/retry
@@ -148,8 +210,10 @@ jobs:
       - name: ruff check .
         # No --exit-zero, no || true. Exit code propagates to the job,
         # which propagates to the required-check gate.
-        run: |
-          ruff check .
+        uses: ./.github/actions/profile
+        with:
+          label: ruff-blocking
+          command: ruff check .
 
   windows-footguns:
     # Static guardrails on Windows-unsafe Python primitives — os.kill(pid, 0),
@@ -157,7 +221,8 @@ jobs:
     # shebang scripts via subprocess, bare open() without encoding=, etc.
     # See scripts/check-windows-footguns.py for the full rule list.
     name: Windows footguns (blocking)
-    runs-on: ubuntu-latest
+    # Small runner: checkout plus a small python checker.
+    runs-on: arc-runner-small
     timeout-minutes: 5
     steps:
       - name: Checkout code
@@ -169,4 +234,4 @@ jobs:
           python-version: "3.11"
 
       - name: Run footgun checker
-        run: python scripts/check-windows-footguns.py --all
+        run: python3 scripts/check-windows-footguns.py --all
