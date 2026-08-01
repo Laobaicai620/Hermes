@@ -14,9 +14,8 @@ Supports two authentication methods:
       - ``GOOGLE_VERTEX_PROJECT`` — your GCP project ID.
       - ``GOOGLE_VERTEX_LOCATION`` — region (default: ``us-central1``).
 
-    When using API key auth the ``Authorization`` header carries the key as a
-    Bearer token and the request is routed to the global ``aiplatform.googleapis.com``
-    host, which internally fans out to the configured region.
+    When using API key auth, requests use the ``x-goog-api-key`` header and route
+    to the global ``aiplatform.googleapis.com`` host via ``GeminiNativeClient``.
 
 2.  **OAuth2 / ADC (legacy)**
     Requires ``pip install google-auth`` and one of:
