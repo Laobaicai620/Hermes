@@ -686,7 +686,7 @@ export function ChatBar({
       const currentDraft = draftRef.current
 
       // Editing a queued turn → walk to the older entry.
-      if (queueEdit && stepQueuedEdit(-1)) {
+      if (queueEdit && (flushEditorToDraft(editorRef.current!), stepQueuedEdit(-1))) {
         event.preventDefault()
         triggerKeyConsumedRef.current = true
 
@@ -728,6 +728,7 @@ export function ChatBar({
       if (queueEdit) {
         event.preventDefault()
         triggerKeyConsumedRef.current = true
+        flushEditorToDraft(editorRef.current!)
         stepQueuedEdit(1)
 
         return
@@ -1189,14 +1190,42 @@ export function ChatBar({
                   onBranchOff={handleBranchOff}
                   onConvertBranch={handleConvertBranch}
                   onListBranches={handleListBranches}
-                  // A tile's rail reviews ITS worktree: pin the pane's scope to
-                  // this surface's cwd. Main keeps the classic follow-the-
-                  // active-session scope (null).
                   onOpen={() => toggleReview(scope.target === 'main' ? null : (cwd ?? null))}
                   onOpenWorktree={openInWorktree}
                   onSwitchBranch={handleSwitchBranch}
                   repoPath={cwd}
                 />
+                {/* Contribution seams: banners above, a row below, inline
+                    additions beside the "+" menu and before the controls.
+                    All four render nothing until something contributes. */}
+                <ContribSlot area={COMPOSER_AREAS.top} />
+                <VoiceActivity state={voiceActivityState} />
+                <VoicePlaybackActivity />
+                {queueEdit && editingQueuedPrompt && (
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-[color-mix(in_srgb,var(--dt-composer-ring)_32%,transparent)] bg-accent/18 px-2 py-1">
+                    <div className="min-w-0 text-[0.7rem] text-muted-foreground/88">
+                      {t.composer.editingQueuedInComposer}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        className="h-6 rounded-md px-2 text-[0.68rem]"
+                        onClick={() => exitQueuedEdit('cancel')}
+                        type="button"
+                        variant="ghost"
+                      >
+                        {t.common.cancel}
+                      </Button>
+                      <Button
+                        className="h-6 rounded-md px-2 text-[0.68rem]"
+                        onClick={() => { flushEditorToDraft(editorRef.current!); exitQueuedEdit('save'); }}
+                        type="button"
+                      >
+                        {t.common.save}
+                      </Button>
+                    </div>
+                  </div>
+                )}
+                {attachments.length > 0 && <AttachmentList attachments={attachments} onRemove={onRemoveAttachment} />}
                 <div
                   className={cn(
                     'relative z-1 flex min-h-0 w-full flex-col gap-(--composer-row-gap) overflow-hidden rounded-[inherit] px-(--composer-surface-pad-x) py-(--composer-surface-pad-y) transition-opacity duration-200 ease-out',
