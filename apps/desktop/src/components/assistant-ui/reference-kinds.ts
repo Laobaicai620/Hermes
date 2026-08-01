@@ -158,8 +158,8 @@ export function referenceRe(): RegExp {
   return new RegExp(REFERENCE_PATTERN.source, 'g')
 }
 
-/** Remove optional wire-format quotes and terminal prose punctuation from a reference value. */
-export function unwrapReferenceValue(raw: string): string {
+/** Remove optional wire-format quotes while preserving every character in the value. */
+export function unquoteReferenceValue(raw: string): string {
   if (raw.length < 2) {
     return raw
   }
@@ -167,9 +167,12 @@ export function unwrapReferenceValue(raw: string): string {
   const head = raw[0]
   const tail = raw[raw.length - 1]
 
-  if ((head === '`' && tail === '`') || (head === '"' && tail === '"') || (head === "'" && tail === "'")) {
-    return raw.slice(1, -1)
-  }
+  return (head === '`' && tail === '`') || (head === '"' && tail === '"') || (head === "'" && tail === "'")
+    ? raw.slice(1, -1)
+    : raw
+}
 
-  return raw.replace(/[,.;!?]+$/, '')
+/** Remove optional wire-format quotes and terminal prose punctuation from a reference value. */
+export function unwrapReferenceValue(raw: string): string {
+  return unquoteReferenceValue(raw).replace(/[,.;!?]+$/, '')
 }

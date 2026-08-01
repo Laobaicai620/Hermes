@@ -135,8 +135,6 @@ const HERMES_DIRECTIVE_RE = referenceRe()
 // something other than another slash.
 const SLASH_SKILL_RE = /(?<=^|\s)\/([a-zA-Z][\w-]*)(?![\w-]*\/)/g
 
-const TRAILING_PUNCTUATION_RE = /[,.;!?]+$/
-
 
 function needsQuoting(value: string): boolean {
   return /[\s()[\]{}<>"'`]/.test(value)
