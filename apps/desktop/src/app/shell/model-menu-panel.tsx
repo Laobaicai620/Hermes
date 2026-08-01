@@ -39,6 +39,7 @@ import {
 import { $collapsedProviders, toggleCollapsedProvider } from '@/store/provider-collapse'
 import { $defaultReasoningEffort } from '@/store/session'
 import type { ModelOptionProvider, ModelOptionsResponse } from '@/types/hermes'
+import type { ModelSelection } from '@/types/model-selection'
 
 import { ModelEditSubmenu, resolveFastControl } from './model-edit-submenu'
 
@@ -47,13 +48,7 @@ import { ModelEditSubmenu, resolveFastControl } from './model-edit-submenu'
 // (reasoning/fast) stays open to play with (its items preventDefault on select).
 export const ModelMenuCloseContext = createContext<() => void>(() => {})
 
-export interface ModelSelection {
-  model: string
-  provider: string
-  /** Runtime id of the surface that opened the menu. When set, the switch
-   *  targets that session (a tile) instead of the primary `$activeSessionId`. */
-  sessionId?: null | string
-}
+export type { ModelSelection }
 
 interface ModelMenuPanelProps {
   gateway?: HermesGateway
