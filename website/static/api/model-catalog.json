@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-07-31T15:41:39Z",
+  "updated_at": "2026-07-31T17:11:54Z",
   "metadata": {
     "source": "hermes-agent repo",
     "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
@@ -224,6 +224,12 @@
         },
         {
           "id": "google/gemini-3.6-flash"
+        },
+        {
+          "id": "google/gemini-3.5-flash-lite"
+        },
+        {
+          "id": "google/gemini-3.1-flash-lite"
         },
         {
           "id": "x-ai/grok-4.5"
