@@ -803,6 +803,7 @@ class BuzzAdapter(BasePlatformAdapter):
         subscribe to any new ones (fresh DMs dispatch from their beginning)."""
         self._membership_since = max(self._membership_since, int(event.get("created_at") or 0))
         before = set(self._channel_state)
+        await self._discover_joined_channels()
         await self._discover_dms(seed=False)
         for channel_id in self._channel_state:
             if channel_id in before:
@@ -961,6 +962,32 @@ class BuzzAdapter(BasePlatformAdapter):
                 await self._seed_channel(ch_id, chat_type="group")
             else:
                 self._channel_state[ch_id] = {"chat_type": "group", "last_ts": 0, "seen": OrderedDict()}
+
+    async def _discover_joined_channels(self) -> None:
+        """Adopt newly joined community channels when no watch list is pinned.
+
+        The initial high-water mark suppresses pre-membership history, matching
+        startup channel discovery. This is deliberately separate from the DM
+        fallback: real channels must never be reclassified as DMs merely
+        because their membership changes.
+        """
+        if self.channels:
+            return
+        code, out, err = await self._run_cli(["channels", "list"])
+        if code != 0:
+            logger.debug(
+                "Buzz: could not discover newly joined channels — %s", _cli_error_message(err, code)
+            )
+            return
+        for ch in _parse_json_list(out):
+            ch_id = str(ch.get("channel_id") or "")
+            if not ch_id:
+                continue
+            self._channel_meta[ch_id] = ch
+            self._channel_names.setdefault(ch_id, str(ch.get("name") or ch_id))
+            if ch_id in self._channel_state or self._may_reclassify_as_dm(ch_id):
+                continue
+            await self._seed_channel(ch_id, chat_type="group")
 
     async def _poll_channel(self, channel_id: str) -> None:
         state = self._channel_state.get(channel_id)

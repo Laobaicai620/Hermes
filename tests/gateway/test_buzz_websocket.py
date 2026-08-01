@@ -119,3 +119,83 @@ async def test_websocket_auth_raises_on_rejection():
         await adapter._authenticate_websocket(RejectingWs())
 
 
+
+@pytest.mark.asyncio
+async def test_membership_event_adopts_new_named_channel_when_unpinned():
+    """A new community membership must subscribe without a gateway restart (#75107)."""
+    adapter = _make_adapter()
+    new_channel = "new-community-channel"
+
+    messages_get_calls = 0
+
+    async def run_cli(args, **_kwargs):
+        nonlocal messages_get_calls
+        if args == ["dms", "list"]:
+            return 0, json.dumps([{"dm_id": new_channel}]), ""
+        if args == ["channels", "list"]:
+            return 0, json.dumps([
+                {"channel_id": new_channel, "name": "release-team", "description": "Announcements"}
+            ]), ""
+        if args[:2] == ["messages", "get"]:
+            messages_get_calls += 1
+            return 0, json.dumps([{"id": "pre-join", "created_at": 41}]), ""
+        raise AssertionError(f"unexpected CLI command: {args}")
+
+    class WebSocket:
+        def __init__(self):
+            self.sent = []
+
+        async def send(self, raw):
+            self.sent.append(json.loads(raw))
+
+    adapter._run_cli = run_cli
+    websocket = WebSocket()
+    subscriptions = {"membership": None}
+    await adapter._handle_membership_event(websocket, subscriptions, {"created_at": 42})
+
+    state = adapter._channel_state[new_channel]
+    assert state["chat_type"] == "group"
+    assert state["last_ts"] == 41
+    assert "pre-join" in state["seen"]
+    subscription_id = next(key for key, value in subscriptions.items() if value == new_channel)
+    assert websocket.sent == [[
+        "REQ", subscription_id, {"kinds": [9], "#h": [new_channel], "since": 40}
+    ]]
+
+    await adapter._handle_membership_event(websocket, subscriptions, {"created_at": 43})
+    assert messages_get_calls == 1
+    assert len(websocket.sent) == 1
+
+@pytest.mark.asyncio
+async def test_membership_event_does_not_adopt_channel_outside_explicit_watch_list():
+    adapter = _make_adapter({"channels": [CHANNEL]})
+
+    async def run_cli(args, **_kwargs):
+        if args == ["dms", "list"]:
+            return 0, "[]", ""
+        if args == ["channels", "list"]:
+            return 0, json.dumps([
+                {"channel_id": "not-configured", "name": "release-team", "description": "Announcements"}
+            ]), ""
+        raise AssertionError(f"unexpected CLI command: {args}")
+
+    adapter._run_cli = run_cli
+    await adapter._handle_membership_event(_FakeWebSocket(), {"membership": None}, {"created_at": 42})
+    assert "not-configured" not in adapter._channel_state
+
+@pytest.mark.asyncio
+async def test_membership_event_leaves_state_unchanged_when_channel_lookup_fails():
+    adapter = _make_adapter()
+
+    async def run_cli(args, **_kwargs):
+        if args == ["dms", "list"]:
+            return 0, "[]", ""
+        if args == ["channels", "list"]:
+            return 1, "", "unavailable"
+        raise AssertionError(f"unexpected CLI command: {args}")
+
+    adapter._run_cli = run_cli
+    subscriptions = {"membership": None}
+    await adapter._handle_membership_event(_FakeWebSocket(), subscriptions, {"created_at": 42})
+    assert adapter._channel_state == {}
+    assert subscriptions == {"membership": None}
