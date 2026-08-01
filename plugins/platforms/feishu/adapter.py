@@ -4691,7 +4691,7 @@ class FeishuAdapter(BasePlatformAdapter):
                     "file_key": file_key,
                     "file_name": display_name,
                 }
-                message_response = await self._feishu_send_with_retry(
+                message_response = await self._send_file_payload_with_thread_retry(
                     chat_id=chat_id,
                     msg_type="post",
                     payload=self._build_media_post_payload(caption=caption, media_tag=media_tag),
@@ -4699,47 +4699,71 @@ class FeishuAdapter(BasePlatformAdapter):
                     metadata=metadata,
                 )
             else:
-                message_response = await self._feishu_send_with_retry(
+                message_response = await self._send_file_payload_with_thread_retry(
                     chat_id=chat_id,
                     msg_type=resolved_message_type,
                     payload=json.dumps({"file_key": file_key}, ensure_ascii=False),
                     reply_to=reply_to,
                     metadata=metadata,
                 )
-                # Audio messages may fail with 99992402 when using thread_id routing.
-                # Try replying to the last message in the thread, then fall back to chat_id.
-                if (not self._response_succeeded(message_response)
-                        and getattr(message_response, "code", None) == 99992402
-                        and resolved_message_type == "audio"
-                        and (metadata or {}).get("thread_id")):
-                    # Try reply API with thread_id as reply anchor
-                    thread_msg_id = (metadata or {}).get("reply_to_message_id")
-                    if not thread_msg_id:
-                        thread_msg_id = await self._fetch_last_message_in_thread(
-                            (metadata or {}).get("thread_id")
-                        )
-                    if thread_msg_id:
-                        logger.info("[Feishu] Audio: retrying via reply API in thread")
-                        message_response = await self._feishu_send_with_retry(
-                            chat_id=chat_id,
-                            msg_type=resolved_message_type,
-                            payload=json.dumps({"file_key": file_key}, ensure_ascii=False),
-                            reply_to=thread_msg_id,
-                            metadata=metadata,
-                        )
-                    if not self._response_succeeded(message_response):
-                        logger.warning("[Feishu] Audio send failed in thread, retrying with chat_id")
-                        message_response = await self._feishu_send_with_retry(
-                            chat_id=chat_id,
-                            msg_type=resolved_message_type,
-                            payload=json.dumps({"file_key": file_key}, ensure_ascii=False),
-                            reply_to=None,
-                            metadata=None,
-                        )
             return self._finalize_send_result(message_response, "file send failed")
         except Exception as exc:
             logger.error("[Feishu] Failed to send file %s: %s", file_path, exc, exc_info=True)
             return SendResult(success=False, error=str(exc))
+
+    async def _send_file_payload_with_thread_retry(
+        self,
+        *,
+        chat_id: str,
+        msg_type: str,
+        payload: str,
+        reply_to: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+    ) -> Any:
+        """Send a file/media payload, recovering from [99992402] thread routing failures.
+
+        Feishu rejects ``thread_id`` as ``receive_id`` on ``message.create``,
+        so sends into a thread with no reply anchor fail with 99992402. When
+        that happens, retry via the reply API anchored on
+        ``metadata.reply_to_message_id`` or the last message in the thread,
+        then fall back to a plain ``chat_id`` create. Shared by the caption
+        (post) and non-caption (file/media/audio) payload branches.
+        """
+        message_response = await self._feishu_send_with_retry(
+            chat_id=chat_id,
+            msg_type=msg_type,
+            payload=payload,
+            reply_to=reply_to,
+            metadata=metadata,
+        )
+        if (not self._response_succeeded(message_response)
+                and getattr(message_response, "code", None) == 99992402
+                and (metadata or {}).get("thread_id")):
+            # Try reply API with thread_id as reply anchor
+            thread_msg_id = (metadata or {}).get("reply_to_message_id")
+            if not thread_msg_id:
+                thread_msg_id = await self._fetch_last_message_in_thread(
+                    (metadata or {}).get("thread_id")
+                )
+            if thread_msg_id:
+                logger.info("[Feishu] File/audio: retrying via reply API in thread")
+                message_response = await self._feishu_send_with_retry(
+                    chat_id=chat_id,
+                    msg_type=msg_type,
+                    payload=payload,
+                    reply_to=thread_msg_id,
+                    metadata=metadata,
+                )
+            if not self._response_succeeded(message_response):
+                logger.warning("[Feishu] File/audio send failed in thread, retrying with chat_id")
+                message_response = await self._feishu_send_with_retry(
+                    chat_id=chat_id,
+                    msg_type=msg_type,
+                    payload=payload,
+                    reply_to=None,
+                    metadata=None,
+                )
+        return message_response
 
     async def _fetch_last_message_in_thread(self, thread_id: str) -> Optional[str]:
         """Fetch the last message_id in a thread for reply-based routing."""
