@@ -2618,3 +2618,264 @@ class TestCreateAgentModelRecovery:
         assert captured[1]["model"] == "minimax/minimax-m3"
 
 
+        assert captured[1]["model"] == "minimax/minimax-m3"
+
+
+        _patch_create_agent_runtime(monkeypatch, {}, FakeAgent)
+
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+
+        import uuid as _uuid
+        for _ in range(50):
+            adapter._create_agent(session_id=str(_uuid.uuid4()))
+
+        # Only the "*" process-wide fallback may exist — never one entry per
+        # ephemeral session_id.
+        assert list(adapter._last_resolved_model.keys()) == ["*"]
+
+    def test_create_agent_wraps_runtime_credential_failure_as_provider_auth_error(self, monkeypatch):
+        """_create_agent() must convert a RuntimeError from
+        gateway.run._resolve_runtime_agent_kwargs() — the sole raiser of
+        RuntimeError(format_runtime_provider_error(...)) in this call graph —
+        into _ProviderAuthResolutionError right at the call site, independent
+        of any caller's exception handling."""
+        from gateway.platforms.api_server import _ProviderAuthResolutionError
+
+        monkeypatch.setattr(
+            "gateway.run._resolve_runtime_agent_kwargs",
+            lambda: (_ for _ in ()).throw(RuntimeError("No credentials found for provider 'nous'")),
+        )
+
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+
+        with pytest.raises(_ProviderAuthResolutionError, match="No credentials found for provider 'nous'"):
+            adapter._create_agent(session_id="api-session")
+
+    def test_create_agent_session_model_pins_ahead_of_request(self, monkeypatch):
+        """Session-persisted model beats per-request body values but yields
+        to an explicit session /model override."""
+        captured = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        _patch_create_agent_runtime(monkeypatch, captured, FakeAgent)
+
+        adapter = APIServerAdapter(PlatformConfig(enabled=True))
+        monkeypatch.setattr(adapter, "_ensure_session_db", lambda: None)
+        monkeypatch.setattr(adapter, "_session_model_override_for", lambda *_: None)
+
+        adapter._create_agent(
+            session_id="s1",
+            session_model="session-row/model",
+            requested_model="request/model",
+        )
+
+        assert captured["model"] == "session-row/model"
+
+
+# ---------------------------------------------------------------------------
+# /v1/chat/completions — hermes.tool_calls payload (issue #73389)
+# ---------------------------------------------------------------------------
+
+
+class TestChatCompletionsToolCallSignal:
+    """Surface hermes.tool_calls in the chat-completions response (#73389)."""
+
+    @staticmethod
+    def _fake_request(body: dict):
+        from aiohttp.test_utils import make_mocked_request
+        raw = json.dumps(body).encode("utf-8")
+        async def _fake_json():
+            return body
+        async def _fake_read():
+            return raw
+        req = make_mocked_request(
+            "POST", "/v1/chat/completions",
+            headers={"Content-Type": "application/json"},
+        )
+        req.json = _fake_json
+        req.read = _fake_read
+        return req
+
+    @pytest.mark.asyncio
+    async def test_tool_call_stats_attached_to_successful_turn(self, adapter):
+        payload = {
+            "final_response": "Disposition at MEDIUM confidence",
+            "messages": [],
+            "api_calls": 1,
+            "tool_call_stats": {
+                "requests": 1, "successful": 1, "failed": 0,
+                "total_results": 1, "used": True,
+            },
+        }
+        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+        with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = (payload, usage)
+            req = self._fake_request({
+                "model": "hermes-agent", "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            resp = await adapter._handle_chat_completions(req)
+        assert resp.status == 200
+        body = json.loads(resp.body)
+        assert body["choices"][0]["finish_reason"] == "stop"
+        hermes = body.get("hermes", {})
+        assert "tool_calls" in hermes
+        assert hermes["tool_calls"] == {"requests": 1, "successful": 1, "failed": 0}
+
+    @pytest.mark.asyncio
+    async def test_zero_tool_success_includes_warning(self, adapter):
+        payload = {
+            "final_response": "MEDIUM confidence disposition",
+            "messages": [], "api_calls": 1,
+            "tool_call_stats": {
+                "requests": 2, "successful": 0, "failed": 2,
+                "total_results": 2, "used": True,
+            },
+        }
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = (payload, usage)
+            req = self._fake_request({
+                "model": "hermes-agent", "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            resp = await adapter._handle_chat_completions(req)
+        assert resp.status == 200
+        body = json.loads(resp.body)
+        tc = body["hermes"]["tool_calls"]
+        assert tc["requests"] == 2 and tc["successful"] == 0 and tc["failed"] == 2
+        assert "zero tool calls succeeded" in tc.get("warning", "")
+
+    @pytest.mark.asyncio
+    async def test_turn_without_tools_omits_hermes_tool_calls(self, adapter):
+        payload = {
+            "final_response": "hi", "messages": [], "api_calls": 1,
+            "tool_call_stats": {
+                "requests": 0, "successful": 0, "failed": 0,
+                "total_results": 0, "used": False,
+            },
+        }
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = (payload, usage)
+            req = self._fake_request({
+                "model": "hermes-agent", "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            resp = await adapter._handle_chat_completions(req)
+        assert resp.status == 200
+        body = json.loads(resp.body)
+        hermes = body.get("hermes", {})
+        assert "tool_calls" not in hermes
+
+    @pytest.mark.asyncio
+    async def test_missing_stats_safely_skipped(self, adapter):
+        payload = {"final_response": "ok", "messages": [], "api_calls": 1}
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = (payload, usage)
+            req = self._fake_request({
+                "model": "hermes-agent", "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            resp = await adapter._handle_chat_completions(req)
+        assert resp.status == 200
+        body = json.loads(resp.body)
+        assert "hermes" not in body or "tool_calls" not in body.get("hermes", {})
+
+    @pytest.mark.asyncio
+    async def test_partial_turn_merges_tool_calls_alongside_existing_hermes(self, adapter):
+        payload = {
+            "final_response": "Partial", "messages": [], "api_calls": 1,
+            "partial": True, "completed": False, "failed": False,
+            "error": "response truncated",
+            "tool_call_stats": {
+                "requests": 1, "successful": 0, "failed": 1,
+                "total_results": 1, "used": True,
+            },
+        }
+        usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        with patch.object(adapter, "_run_agent", new_callable=AsyncMock) as mock_run:
+            mock_run.return_value = (payload, usage)
+            req = self._fake_request({
+                "model": "hermes-agent", "stream": False,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            resp = await adapter._handle_chat_completions(req)
+        assert resp.status == 200
+        body = json.loads(resp.body)
+        hermes = body["hermes"]
+        assert hermes["partial"] is True and hermes["completed"] is False
+        assert hermes["tool_calls"]["requests"] == 1
+        assert hermes["tool_calls"]["failed"] == 1
+        assert hermes["tool_calls"]["successful"] == 0
+
+    @pytest.mark.asyncio
+    async def test_sse_finish_chunk_includes_tool_calls_metadata(self, adapter):
+        """Streaming SSE terminal chunk must carry ``hermes.tool_calls``
+        alongside the non-streaming response (#73389 parity)."""
+        import gateway.platforms.api_server as api_mod
+        import queue as _q
+
+        fake_request = MagicMock()
+        fake_request.headers = {}
+        written_payloads: list = []
+
+        class _FakeStreamResponse:
+            async def prepare(self, req):
+                pass
+
+            async def write(self, payload):
+                written_payloads.append(payload)
+
+        stream_q: _q.Queue = _q.Queue()
+        stream_q.put(None)  # End-of-stream sentinel
+
+        payload = {
+            "final_response": "ok",
+            "messages": [],
+            "api_calls": 1,
+            "tool_call_stats": {
+                "requests": 2, "successful": 2, "failed": 0,
+                "total_results": 2, "used": True,
+            },
+        }
+        usage = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+
+        async def _agent_coro():
+            return payload, usage
+
+        agent_task = asyncio.ensure_future(_agent_coro())
+        completion_id = f"resp_{uuid.uuid4().hex[:28]}"
+
+        with patch.object(api_mod.web, "StreamResponse", return_value=_FakeStreamResponse()):
+            await adapter._write_sse_chat_completion(
+                request=fake_request,
+                completion_id=completion_id,
+                model="hermes-agent",
+                created=int(time.time()),
+                stream_q=stream_q,
+                agent_task=agent_task,
+                agent_ref=[None],
+                session_id=None,
+                gateway_session_key=None,
+            )
+
+        # The last non-DONE payload is the finish chunk
+        non_done = []
+        for p in written_payloads:
+            decoded = p.decode("utf-8")
+            if decoded.startswith("data: "):
+                body = decoded[len("data: "):].strip()
+                if body and body != "[DONE]":
+                    non_done.append(json.loads(body))
+        assert len(non_done) >= 1
+        finish_chunk = non_done[-1]
+        assert "hermes" in finish_chunk
+        tc = finish_chunk["hermes"]["tool_calls"]
+        assert tc == {"requests": 2, "successful": 2, "failed": 0}
