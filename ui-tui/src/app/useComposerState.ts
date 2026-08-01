@@ -14,6 +14,7 @@ import { useCompletion } from '../hooks/useCompletion.js'
 import { useInputHistory } from '../hooks/useInputHistory.js'
 import { useQueue } from '../hooks/useQueue.js'
 import { isUsableClipboardText, readClipboardText } from '../lib/clipboard.js'
+import { shouldProbeClipboard } from '../lib/clipboardProbe.js'
 import { resolveEditor } from '../lib/editor.js'
 import { readOsc52Clipboard } from '../lib/osc52.js'
 import { isRemoteShellSession } from '../lib/terminalSetup.js'
@@ -114,6 +115,10 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   // of truth for "what is in the composer right now".
   const inputRef = useRef('')
   const tokensRef = useRef<ComposerToken[]>([])
+  // Timestamp (ms) of the most recent speculative clipboard probe triggered by
+  // an empty-bracketed-paste event.  Debounces the probe so mouse-tracking
+  // fragments don't flood the OS pasteboard with reads.  (#75150)
+  const lastQuietProbeRef = useRef(0)
 
   const setInput = useCallback<StateSetter<string>>(next => {
     inputRef.current = typeof next === 'function' ? next(inputRef.current) : next
@@ -235,7 +240,19 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
       const cleanedText = stripTrailingPasteNewlines(text)
 
       if (!cleanedText || !/[^\n]/.test(cleanedText)) {
-        return bracketed ? pasteClipboardImage(value, cursor, true) : null
+        if (!bracketed) {
+          return null
+        }
+        // Debounce the speculative clipboard probe (#75150): repeated empty-bracketed-paste events from mouse-tracking fragments must not flood the OS pasteboard with reads.
+        const now = Date.now()
+
+        if (!shouldProbeClipboard(lastQuietProbeRef.current, now)) {
+          return null
+        }
+
+        lastQuietProbeRef.current = now
+
+        return pasteClipboardImage(value, cursor, true)
       }
 
       const sid = getUiState().sid
