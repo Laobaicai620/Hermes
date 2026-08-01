@@ -758,7 +758,13 @@ NOUS_EXTRA_BODY = _nous_extra_body()
 auxiliary_is_nous: bool = False
 
 # Default auxiliary models per provider
-_OPENROUTER_MODEL = "google/gemini-3-flash-preview"
+# NOTE: The OpenRouter default MUST carry a ``:free`` suffix. Auxiliary tasks
+# (compression, title generation, session search, …) fire in the background and
+# are expected to be cost-free by users who have pinned all visible surfaces to
+# free/local lanes. A paid model here creates a silent cash lane reachable from
+# vendor code the moment an ``OPENROUTER_API_KEY`` exists (e.g. for a separate
+# deliberate ``:free`` fallback rung). See #75803.
+_OPENROUTER_MODEL = "inclusionai/ring-2.6-1t:free"
 _NOUS_MODEL = "google/gemini-3-flash-preview"
 _NOUS_DEFAULT_BASE_URL = "https://inference-api.nousresearch.com/v1"
 _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
