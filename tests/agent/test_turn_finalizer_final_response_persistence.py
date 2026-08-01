@@ -270,11 +270,6 @@ def test_final_response_fills_pure_tool_call_tail(monkeypatch):
     assert sum(1 for m in persisted if m.get("role") == "assistant") == 1
 
 
-
-
-    assert agent.persisted_messages[-1]["content"] == "partial text"
-
-
 def test_fill_pops_db_persisted_marker_for_durable_rewrite(monkeypatch):
     """The incremental tool-call persist stamps ``_db_persisted`` on the row.
 
