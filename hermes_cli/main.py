@@ -66,7 +66,10 @@ except ModuleNotFoundError:
 # any dependency touching ``platform.uname()`` at import time flashes a
 # visible console when this process is windowless (pythonw gateway + every
 # kanban worker).  No-op on POSIX; never raises.
-from hermes_cli._subprocess_compat import suppress_platform_ver_console
+from hermes_cli._subprocess_compat import (
+    suppress_platform_ver_console,
+    windows_hide_flags,
+)
 
 suppress_platform_ver_console()
 
@@ -2039,6 +2042,15 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
             "--progress=false",
         ]
 
+        # CREATE_NO_WINDOW: this call is spawned from the windowless
+        # pythonw.exe dashboard/gateway backend (e.g. a Windows Scheduled
+        # Task), but without this flag a console-subsystem child (npm.cmd)
+        # gets its own new console — visibly, if the user's default
+        # terminal handler is Windows Terminal (Settings > For developers >
+        # Terminal delegation) — even though the parent has no window of
+        # its own. Same pattern as the wmic scan above; see
+        # windows_hide_flags()'s docstring. Imported at module scope: the
+        # build spawns below run even when this install block is skipped.
         def _run_tui_install() -> subprocess.CompletedProcess:
             return subprocess.run(
                 npm_install_cmd,
@@ -2049,6 +2061,7 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
                 encoding="utf-8",
                 errors="replace",
                 env={**os.environ, "CI": "1"},
+                creationflags=windows_hide_flags(),
             )
 
         result = _run_tui_install()
@@ -2085,6 +2098,7 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=windows_hide_flags(),
         )
         if result.returncode != 0:
             combined = f"{result.stdout or ''}{result.stderr or ''}".strip()
@@ -2115,6 +2129,7 @@ def _make_tui_argv(tui_dir: Path, tui_dev: bool) -> tuple[list[str], Path]:
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=windows_hide_flags(),
         )
         if result.returncode != 0:
             combined = f"{result.stdout or ''}{result.stderr or ''}".strip()
