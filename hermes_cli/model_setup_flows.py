@@ -2615,8 +2615,7 @@ def _model_flow_vertex(config, current_model=""):
         if discovered:
             print(f"found {len(discovered)} models ✓")
         else:
-            print("not available with API keys — using curated list.")
-            print("    (Model listing requires OAuth2/ADC, not API key.)")
+            print("using curated model list.")
     else:
         print("  (Using curated model list — set GOOGLE_VERTEX_API_KEY +")
         print("   GOOGLE_VERTEX_PROJECT for dynamic discovery.)")
