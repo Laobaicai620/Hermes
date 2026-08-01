@@ -68,6 +68,7 @@ class TestReadonlyDispatchDetector:
     ])
     def test_detects_readonly_dispatch_commands(self, text):
         cli = _make_cli()
+        cli._agent_running = True
         assert cli._should_handle_readonly_dispatch_inline(text) is True
 
     # ── Commands that must NOT dispatch inline ────────────────────────
@@ -100,3 +101,11 @@ class TestReadonlyDispatchDetector:
     def test_ignores_unknown_commands(self):
         cli = _make_cli()
         assert cli._should_handle_readonly_dispatch_inline("/nonexistent") is False
+
+    def test_ignores_when_agent_idle(self):
+        """Read-only inline dispatch must only fire while the agent is running.
+        When idle, commands follow the normal process_loop path."""
+        cli = _make_cli()
+        cli._agent_running = False
+        assert cli._should_handle_readonly_dispatch_inline("/status") is False
+        assert cli._should_handle_readonly_dispatch_inline("/egress") is False
