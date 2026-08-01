@@ -1370,9 +1370,21 @@ class ProcessRegistry:
                 flags = fcntl.fcntl(fd, fcntl.F_GETFL)
                 fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
                 try:
-                    chunk = stdout.read()
-                    if chunk:
-                        drained = chunk if isinstance(chunk, str) else chunk.decode("utf-8", errors="replace")
+                    # Drain via raw os.read() on the fd, NOT stdout.read(): the
+                    # reader thread holds the buffered-stream lock while mid-
+                    # read1(), so stdout.read() blocks on that lock despite
+                    # O_NONBLOCK (the #34711-review race). os.read() bypasses it.
+                    _drain_parts = []
+                    while True:
+                        try:
+                            _raw = os.read(fd, 65536)
+                        except BlockingIOError:
+                            break
+                        if not _raw:
+                            break
+                        _drain_parts.append(_raw)
+                    if _drain_parts:
+                        drained = b"".join(_drain_parts).decode("utf-8", errors="replace")
                 except (BlockingIOError, OSError, ValueError):
                     pass
                 finally:
