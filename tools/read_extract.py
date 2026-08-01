@@ -90,11 +90,12 @@ def _extract_notebook(path: str) -> str:
         counts[typ] += 1
         suffix = f" {counts[typ]}" if typ != "raw" else ""
         # nbformat v3 code cells store their text under "input"; markdown/raw
-        # cells (and every v4 cell) use "source". Prefer "source", falling back
-        # to "input" so legacy-v3 code cells — reached via the "worksheets"
-        # branch above — aren't silently dropped as empty.
+        # cells (and every v4 cell) use "source". Fall back to "input" only when
+        # "source" is absent, so legacy-v3 code cells — reached via the
+        # "worksheets" branch above — aren't silently dropped as empty. A cell
+        # that has an (even empty) "source" keeps it: "source" always wins.
         body = cell.get("source")
-        if not body:
+        if body is None:
             body = cell.get("input", "")
         out.extend((f"# ── {labels[typ]} cell{suffix} ──", _source_text(body).rstrip("\n"), ""))
     if not out:

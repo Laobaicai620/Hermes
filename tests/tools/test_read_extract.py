@@ -128,6 +128,21 @@ class TestNotebookExtraction(unittest.TestCase):
         self.assertIn("print(os.getcwd())", text)
         self.assertIn("v3 heading text", text)
 
+    def test_present_empty_source_not_overridden_by_input(self):
+        # A cell that carries an explicit (even empty) "source" keeps it —
+        # "source" always wins over "input" when present, so a blank source is
+        # not silently replaced by a stale "input" field.
+        p = os.path.join(self.tmp, "nb_empty_source.ipynb")
+        nb = {"worksheets": [{"cells": [
+            {"cell_type": "code", "source": "", "input": "SHOULD_NOT_APPEAR"},
+            {"cell_type": "markdown", "source": "real markdown"}]}],
+            "nbformat": 3}
+        with open(p, "w") as fh:
+            json.dump(nb, fh)
+        text = extract_document_text(p)
+        self.assertNotIn("SHOULD_NOT_APPEAR", text)
+        self.assertIn("real markdown", text)
+
     def test_malformed_notebook_raises(self):
         p = os.path.join(self.tmp, "bad.ipynb")
         with open(p, "w") as fh:
