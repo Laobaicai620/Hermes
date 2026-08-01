@@ -253,14 +253,26 @@ if (USER_DATA_OVERRIDE) {
 }
 
 const DEV_SERVER = process.env.HERMES_DESKTOP_DEV_SERVER
-const IS_PACKAGED = app.isPackaged || Boolean(process.env.HERMES_DESKTOP_IS_PACKAGED)
+// A dev-server run is by definition an unpackaged source-tree run, so it must
+// never be treated as packaged (keeps the DevTools CDP port open and routes
+// APP_ROOT below to the source tree).
+const IS_PACKAGED = process.env.HERMES_DESKTOP_DEV_SERVER
+  ? false
+  : app.isPackaged || Boolean(process.env.HERMES_DESKTOP_IS_PACKAGED)
 const IS_MAC = process.platform === 'darwin'
 const IS_WINDOWS = process.platform === 'win32'
 const IS_WSL = isWslEnvironment()
 // Truthful macOS kernel major (Tahoe = 25). Product version lies (16 vs 26) per
 // build SDK, so gate Tahoe workarounds on Darwin instead.
 const DARWIN_MAJOR = IS_MAC ? Number.parseInt(os.release(), 10) || 0 : 0
-const APP_ROOT = app.getAppPath()
+
+// APP_ROOT resolution: in dev mode the ESM bundle lives in dist/ and
+// `app.getAppPath()` can point at the dist directory itself, so resolve the
+// source-tree root explicitly (parent of dist/). Packaged and unpackaged prod
+// keep the canonical Electron answer via app.getAppPath().
+const APP_ROOT = process.env.HERMES_DESKTOP_DEV_SERVER
+  ? path.resolve(__dirname, '..')
+  : app.getAppPath()
 
 // Preload must be plain JS — Electron's sandbox can't run .ts, and tsx's
 // ESM loader is broken on Electron 40's Node (ERR_INVALID_RETURN_PROPERTY_VALUE).
@@ -6026,44 +6038,23 @@ function openOauthLoginWindow(baseUrl, { silent = false } = {}) {
         return
       }
 
-      if (await hasOauthSessionCookie(baseUrl)) {
-        finish(null)
+      try {
+        if (await hasOauthSessionCookie(baseUrl)) {
+          finish(null)
+        }
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error('Unknown authentication error'))
       }
     }
 
-    try {
-      win = new BrowserWindow({
-        width: 520,
-        height: 720,
-        title: silent ? 'Connecting to Hermes Cloud agent…' : 'Sign in to Hermes gateway',
-        autoHideMenuBar: true,
-        // Silent cascade: start HIDDEN. The auto-SSO 302 chain completes in
-        // well under a second, so the window normally never needs to show. We
-        // only reveal it as a fallback if the cascade DOESN'T complete quickly
-        // (e.g. the portal session lapsed and the gate fell through to the
-        // interactive chooser) — see the reveal timer below.
-        show: !silent,
-        webPreferences: {
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-          session: sess,
-          webSecurity: true
-        }
-      })
-    } catch (error) {
-      finish(error instanceof Error ? error : new Error(String(error)))
+    const checkCookieHandler = () => void checkCookie()
 
-      return
+    win.webContents.on('did-navigate', checkCookieHandler)
+    win.webContents.on('did-redirect-navigation', checkCookieHandler)
+    win.webContents.on('did-frame-navigate', checkCookieHandler)
+    if (!settled) {
+      pollTimer = setInterval(() => void checkCookie(), 750)
     }
-
-    // Re-check the cookie jar on every successful navigation (the callback
-    // redirect is the moment cookies get set) plus a low-frequency poll as a
-    // belt-and-braces fallback for IDPs that finish via in-page JS.
-    win.webContents.on('did-navigate', () => void checkCookie())
-    win.webContents.on('did-redirect-navigation', () => void checkCookie())
-    win.webContents.on('did-frame-navigate', () => void checkCookie())
-    pollTimer = setInterval(() => void checkCookie(), 750)
 
     // Silent-mode reveal fallback: if the cascade hasn't settled shortly, the
     // auto-SSO didn't go through silently (no portal session, multi-provider,
@@ -6083,15 +6074,18 @@ function openOauthLoginWindow(baseUrl, { silent = false } = {}) {
     }
 
     win.on('closed', () => {
+      clearTimeout(revealTimer)
+      win.webContents.removeListener('did-navigate', checkCookieHandler)
+      win.webContents.removeListener('did-redirect-navigation', checkCookieHandler)
+      win.webContents.removeListener('did-frame-navigate', checkCookieHandler)
       if (!settled) {
         finish(new Error('Login window closed before authentication completed.'))
       }
+      if (pollTimer) {
+        clearInterval(pollTimer)
+      }
     })
 
-    // ``next`` is intentionally omitted: the gateway lands on ``/`` after
-    // login, which is a valid authenticated page that sets the cookies. We
-    // only care that the cookie jar is populated.
-    //
     // silent=true loads the protected root so the gate auto-SSOs (no chooser);
     // silent=false loads the public ``/login`` chooser for interactive sign-in.
     const normalizedBase = normalizeRemoteBaseUrl(baseUrl)
@@ -6527,11 +6521,17 @@ function openPortalLoginWindow() {
         return
       }
 
-      // A live portal (Privy) session cookie means sign-in completed.
-      if (await hasLivePortalSession()) {
-        finish(null)
+      try {
+        // A live portal (Privy) session cookie means sign-in completed.
+        if (await hasLivePortalSession()) {
+          finish(null)
+        }
+      } catch (err) {
+        finish(err instanceof Error ? err : new Error('Unknown authentication error'))
       }
     }
+
+    const checkCookieHandler = () => void checkCookie()
 
     try {
       win = new BrowserWindow({
@@ -6553,14 +6553,22 @@ function openPortalLoginWindow() {
       return
     }
 
-    win.webContents.on('did-navigate', () => void checkCookie())
-    win.webContents.on('did-redirect-navigation', () => void checkCookie())
-    win.webContents.on('did-frame-navigate', () => void checkCookie())
-    pollTimer = setInterval(() => void checkCookie(), 750)
+    win.webContents.on('did-navigate', checkCookieHandler)
+    win.webContents.on('did-redirect-navigation', checkCookieHandler)
+    win.webContents.on('did-frame-navigate', checkCookieHandler)
+    if (!settled) {
+      pollTimer = setInterval(() => void checkCookie(), 750)
+    }
 
     win.on('closed', () => {
+      win.webContents.removeListener('did-navigate', checkCookieHandler)
+      win.webContents.removeListener('did-redirect-navigation', checkCookieHandler)
+      win.webContents.removeListener('did-frame-navigate', checkCookieHandler)
       if (!settled) {
         finish(new Error('Sign-in window closed before authentication completed.'))
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer)
       }
     })
 
