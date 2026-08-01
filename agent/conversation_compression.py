@@ -1257,6 +1257,91 @@ def finalize_context_engine_compression_notification(
     return bool(pending())
 
 
+def _emit_compression_auth_hint(agent: Any) -> None:
+    """Surface the compression auxiliary's own provider/model/endpoint when
+    compression aborted on the auxiliary summary call (#72636).
+
+    The identity actually used on the wire for the summary call is
+    resolved from ``auxiliary.compression`` config by
+    ``_resolve_task_provider_model`` and recorded on the compressor as
+    ``_last_aux_call_provider`` / ``_last_aux_call_model`` /
+    ``_last_aux_call_base_url``. This is *not* the same as
+    ``compressor.provider`` / ``compressor.summary_model`` /
+    ``compressor.base_url`` — those carry the *main* model's identity
+    (the compressor is initialized against the main runtime), so reading
+    them here would point the user at the wrong endpoint whenever the
+    compression auxiliary is configured separately. The surrounding
+    "Compression aborted" warning says *that* something failed; this
+    companion block says *which* endpoint to fix.
+
+    Called only from the compression-abort branch in
+    :func:`compress_context`. The helper runs after the current
+    compression attempt has completed, avoiding the pre-request and
+    unrelated-main-error ordering problems that an earlier call site
+    in the main-model API-error path introduced. The identity fields
+    are populated before the summary ``call_llm`` fires, so they are
+    fresh at this call site.
+
+    The gate is the per-attempt ``_last_attempt_failure_class`` (reset at
+    the top of every ``_generate_summary`` attempt), NOT the sticky
+    ``_last_summary_auth_failure`` — that flag intentionally persists
+    across compress() calls to protect the cooldown guard, so a 401
+    followed by a forced retry that fails with a 500 would otherwise be
+    mis-attributed as an auth failure (#72636).
+
+    Falls back to the main-model identity when no separate auxiliary was
+    resolved (``auxiliary.compression`` unset / ``auto``) and says so
+    explicitly, rather than silently reporting a wrong endpoint.
+
+    Wording is chosen to pass the gateway noise filter
+    (``_TELEGRAM_NOISY_STATUS_RE``) — it must NOT match
+    ``auxiliary\\s+.+\\s+failed`` / ``compression\\s+summary\\s+failed``
+    patterns, otherwise messaging platforms (Telegram/Discord/Slack)
+    silently swallow the diagnostic and the user never sees it.
+    """
+    _ctx_comp = getattr(agent, "context_compressor", None)
+    if _ctx_comp is None:
+        return
+    _cls = getattr(_ctx_comp, "_last_attempt_failure_class", None)
+    if _cls not in ("auth", "network", "other"):
+        return
+
+    _aux_provider = (getattr(_ctx_comp, "_last_aux_call_provider", "") or "").strip()
+    _aux_model = (getattr(_ctx_comp, "_last_aux_call_model", "") or "").strip()
+    _aux_base = (getattr(_ctx_comp, "_last_aux_call_base_url", "") or "").strip()
+
+    # When auxiliary.compression is unset / "auto", the summary call runs
+    # against the main model — report that honestly instead of inventing a
+    # phantom auxiliary endpoint.
+    if not _aux_provider and not _aux_model and not _aux_base:
+        _aux_provider = (getattr(_ctx_comp, "provider", "") or "auto").strip() or "auto"
+        _aux_model = (getattr(_ctx_comp, "model", "") or "unknown").strip() or "unknown"
+        _aux_base = (getattr(_ctx_comp, "base_url", "") or "unknown").strip() or "unknown"
+        _note = " (auxiliary.compression is not configured — using main model)"
+    else:
+        _note = ""
+
+    # Per-class guidance. Wording avoids the gateway noise-filter patterns
+    # (notably "auxiliary ... failed" and "compression summary failed") so
+    # the message reaches Telegram/Discord/Slack, not just local/CLI.
+    if _cls == "auth":
+        _guidance = (
+            "auth/permission error — check the credential and "
+            "auxiliary.compression in config.yaml"
+        )
+    elif _cls == "network":
+        _guidance = "network/connection error — this is usually transient"
+    else:
+        _guidance = "error — see agent.log for detail"
+
+    agent._emit_warning(
+        f"⚠ Compression auxiliary endpoint could not be reached "
+        f"({_guidance}). "
+        f"🔌 Provider: {_aux_provider}  Model: {_aux_model}  "
+        f"🌐 Endpoint: {_aux_base}{_note}"
+    )
+
+
 def compress_context(
     agent: Any,
     messages: list,
@@ -1854,6 +1939,11 @@ def compress_context(
                         "No messages were dropped — conversation continues unchanged. "
                         "Run /compress to retry, or /new to start a fresh session."
                     )
+                # Point at the *compression* endpoint that failed, not the
+                # main model's identity (agent.provider/model/base_url are the
+                # main model's). The helper gates on the per-attempt failure
+                # class and is silent when no useful attribution applies (#72636).
+                _emit_compression_auth_hint(agent)
                 _existing_sp = getattr(agent, "_cached_system_prompt", None)
                 if not _existing_sp:
                     _existing_sp = agent._build_system_prompt(system_message)
