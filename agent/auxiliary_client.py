@@ -534,7 +534,7 @@ def _get_aux_model_for_provider(provider_id: str) -> str:
 # plus providers we intentionally keep pinned here (e.g. Anthropic predates
 # profiles). New providers should set default_aux_model on their profile instead.
 _API_KEY_PROVIDER_AUX_MODELS_FALLBACK: Dict[str, str] = {
-    "gemini": "gemini-3-flash-preview",
+    "gemini": "gemini-3.6-flash",
     "zai": "glm-4.5-flash",
     "kimi-coding": "kimi-k2-turbo-preview",
     "stepfun": "step-3.5-flash",
@@ -543,7 +543,7 @@ _API_KEY_PROVIDER_AUX_MODELS_FALLBACK: Dict[str, str] = {
     "anthropic": "claude-haiku-4-5-20251001",
     "opencode-zen": "gemini-3-flash",
     "opencode-go": "glm-5",
-    "kilocode": "google/gemini-3-flash-preview",
+    "kilocode": "google/gemini-3.6-flash",
     "ollama-cloud": "nemotron-3-nano:30b",
     "tencent-tokenhub": "hy3-preview",
     # NB: no "deepinfra" entry — its aux model lives on the ProviderProfile
@@ -765,7 +765,13 @@ auxiliary_is_nous: bool = False
 # vendor code the moment an ``OPENROUTER_API_KEY`` exists (e.g. for a separate
 # deliberate ``:free`` fallback rung). See #75803.
 _OPENROUTER_MODEL = "inclusionai/ring-2.6-1t:free"
-_NOUS_MODEL = "google/gemini-3-flash-preview"
+# OpenRouter vision-capable free model for auxiliary vision tasks.
+# The text-only ``_OPENROUTER_MODEL`` cannot process images; when the vision
+# auto-detect chain falls through to OpenRouter (step 2), use this model
+# instead so image-bearing requests succeed without silently dropping to a
+# paid model. See #75803.
+_OPENROUTER_VISION_MODEL = "google/gemini-2.0-flash-exp:free"
+_NOUS_MODEL = "google/gemini-3.6-flash"
 _NOUS_DEFAULT_BASE_URL = "https://inference-api.nousresearch.com/v1"
 _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
 _AUTH_JSON_PATH = get_hermes_home() / "auth.json"
@@ -2219,7 +2225,7 @@ def _try_nous(vision: bool = False) -> Tuple[Optional[OpenAI], Optional[str]]:
     # The /api/nous/recommended-models endpoint is the authoritative source:
     # it distinguishes paid vs free tier recommendations, and get_nous_recommended_aux_model
     # auto-detects the caller's tier via check_nous_free_tier().  Fall back to
-    # _NOUS_MODEL (google/gemini-3-flash-preview) when the Portal is unreachable
+    # _NOUS_MODEL (google/gemini-3.6-flash) when the Portal is unreachable
     # or returns a null recommendation for this task type.
     model = _NOUS_MODEL
     try:
@@ -2278,7 +2284,7 @@ def _refresh_nous_recommended_model(
 
       * the Portal's current recommendation for the task, if it differs from
         the model that just failed; otherwise
-      * ``_NOUS_MODEL`` (google/gemini-3-flash-preview), the known-good default,
+      * ``_NOUS_MODEL`` (google/gemini-3.6-flash), the known-good default,
         if it too differs from the failed model.
 
     Returns ``None`` when no usable alternative is available (e.g. the Portal
@@ -5108,7 +5114,7 @@ def resolve_provider_client(
             return None, None
         # When auto-detection lands on a non-OpenRouter provider (e.g. a
         # local server), an OpenRouter-formatted model override like
-        # "google/gemini-3-flash-preview" won't work.  Drop it and use
+        # "google/gemini-3.6-flash" won't work.  Drop it and use
         # the provider's own default model instead.
         if model and "/" in model and resolved and "/" not in resolved:
             logger.debug(
@@ -5631,7 +5637,7 @@ def resolve_provider_client(
                            "could not mint token / resolve project")
             return None, None
 
-        default_model = "google/gemini-3-flash-preview"
+        default_model = "google/gemini-3.6-flash"
         final_model = _normalize_resolved_model(model or default_model, provider)
         try:
             from openai import OpenAI
@@ -5812,7 +5818,11 @@ def _resolve_strict_vision_backend(
     if provider == "copilot":
         return resolve_provider_client("copilot", model, is_vision=True)
     if provider == "openrouter":
-        return _try_openrouter(model=model)
+        # Use a vision-capable free model — the text-only _OPENROUTER_MODEL
+        # cannot process images. Fall back to _OPENROUTER_VISION_MODEL when
+        # no explicit model is supplied.
+        vision_model = model or _OPENROUTER_VISION_MODEL
+        return _try_openrouter(model=vision_model)
     if provider == "nous":
         # Must go through resolve_provider_client so anthropic/* vision
         # recommendations wrap onto /v1/messages — _try_nous alone returns
