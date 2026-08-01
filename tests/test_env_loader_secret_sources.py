@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -21,14 +22,21 @@ if str(ROOT) not in sys.path:
 from hermes_cli import env_loader  # noqa: E402
 
 
+_TEST_HOME = Path("/tmp/hermes-secret-source-test-home")
+
+
+def _record_source(name: str, source: str, home: Path = _TEST_HOME) -> None:
+    env_loader._SECRET_SOURCES_BY_HOME.setdefault(str(home.resolve()), {})[name] = source
+
+
 @pytest.fixture(autouse=True)
 def _reset_sources():
     """Each test starts with a clean source map and applied-home guard."""
-    env_loader._SECRET_SOURCES.clear()
+    env_loader._SECRET_SOURCES_BY_HOME.clear()
     env_loader._SECRET_SOURCE_VALUES_BY_HOME.clear()
     env_loader.reset_secret_source_cache()
     yield
-    env_loader._SECRET_SOURCES.clear()
+    env_loader._SECRET_SOURCES_BY_HOME.clear()
     env_loader._SECRET_SOURCE_VALUES_BY_HOME.clear()
     env_loader.reset_secret_source_cache()
 
@@ -38,8 +46,22 @@ def test_get_secret_source_returns_none_for_untracked_var():
 
 
 def test_get_secret_source_returns_label_for_tracked_var():
-    env_loader._SECRET_SOURCES["ANTHROPIC_API_KEY"] = "bitwarden"
+    _record_source("ANTHROPIC_API_KEY", "bitwarden")
     assert env_loader.get_secret_source("ANTHROPIC_API_KEY") == "bitwarden"
+
+
+def test_get_secret_source_is_scoped_by_resolved_home(tmp_path):
+    """Two profiles may attribute the same key to different source backends."""
+    home_a = tmp_path / "alpha"
+    home_b = tmp_path / "beta"
+    _record_source("SHARED_API_KEY", "bitwarden", home_a)
+    _record_source("SHARED_API_KEY", "onepassword", home_b)
+
+    assert env_loader.get_secret_source("SHARED_API_KEY", home_a) == "bitwarden"
+    assert env_loader.get_secret_source("SHARED_API_KEY", home_b) == "onepassword"
+    assert env_loader.format_secret_source_suffix("SHARED_API_KEY", home_a) == " (from Bitwarden)"
+    assert env_loader.format_secret_source_suffix("SHARED_API_KEY", home_b) == " (from 1Password)"
+    assert env_loader.get_secret_source("SHARED_API_KEY") is None
 
 
 def test_get_secret_source_values_returns_home_snapshot_copy(tmp_path):
@@ -70,7 +92,7 @@ def test_format_secret_source_suffix_empty_for_untracked():
 
 
 def test_format_secret_source_suffix_bitwarden_uses_proper_name():
-    env_loader._SECRET_SOURCES["ANTHROPIC_API_KEY"] = "bitwarden"
+    _record_source("ANTHROPIC_API_KEY", "bitwarden")
     assert (
         env_loader.format_secret_source_suffix("ANTHROPIC_API_KEY")
         == " (from Bitwarden)"
@@ -80,7 +102,7 @@ def test_format_secret_source_suffix_bitwarden_uses_proper_name():
 def test_format_secret_source_suffix_generic_label_for_future_sources():
     # Future-proofing: a new secret source (e.g. "vault") should still
     # produce a sensible label without needing to edit every call site.
-    env_loader._SECRET_SOURCES["OPENAI_API_KEY"] = "vault"
+    _record_source("OPENAI_API_KEY", "vault")
     assert (
         env_loader.format_secret_source_suffix("OPENAI_API_KEY")
         == " (from vault)"
@@ -88,7 +110,7 @@ def test_format_secret_source_suffix_generic_label_for_future_sources():
 
 
 def test_format_secret_source_suffix_onepassword_uses_proper_name():
-    env_loader._SECRET_SOURCES["OPENAI_API_KEY"] = "onepassword"
+    _record_source("OPENAI_API_KEY", "onepassword")
     assert (
         env_loader.format_secret_source_suffix("OPENAI_API_KEY")
         == " (from 1Password)"
@@ -133,6 +155,45 @@ def test_apply_external_secret_sources_records_bitwarden_origin(tmp_path, monkey
         env_loader.format_secret_source_suffix("ANTHROPIC_API_KEY")
         == " (from Bitwarden)"
     )
+
+
+def test_cold_profile_bitwarden_uses_profile_bootstrap_without_global_env(
+    tmp_path, monkeypatch
+):
+    """Real Bitwarden adapter reads its token from the profile-local view."""
+    monkeypatch.delenv("BWS_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    (tmp_path / ".env").write_text(
+        "BWS_ACCESS_TOKEN=profile-bootstrap\n", encoding="utf-8"
+    )
+    (tmp_path / "config.yaml").write_text(
+        "secrets:\n"
+        "  bitwarden:\n"
+        "    enabled: true\n"
+        "    project_id: test-project\n"
+        "    access_token_env: BWS_ACCESS_TOKEN\n",
+        encoding="utf-8",
+    )
+
+    import agent.secret_sources.bitwarden as bw_module
+    from agent.secret_sources import registry as reg_module
+
+    captured = {}
+    monkeypatch.setattr(bw_module, "find_bws", lambda **_kw: Path("/fake/bws"))
+
+    def _fake_fetch(**kwargs):
+        captured.update(kwargs)
+        return {"ANTHROPIC_API_KEY": "profile-provider-key"}, []
+
+    monkeypatch.setattr(bw_module, "fetch_bitwarden_secrets", _fake_fetch)
+    reg_module._reset_registry_for_tests()
+
+    assert env_loader.hydrate_profile_secret_sources(tmp_path) == {
+        "ANTHROPIC_API_KEY": "profile-provider-key"
+    }
+    assert captured["access_token"] == "profile-bootstrap"
+    assert os.environ.get("BWS_ACCESS_TOKEN") is None
+    assert os.environ.get("ANTHROPIC_API_KEY") is None
 
 
 def test_apply_external_secret_sources_noop_when_disabled(tmp_path, monkeypatch):
@@ -410,3 +471,147 @@ def test_apply_external_secret_sources_bad_ttl_does_not_crash(tmp_path, monkeypa
 
     # Coerced to the 300s default rather than raising ValueError.
     assert captured["cache_ttl_seconds"] == 300
+
+
+def test_cold_profile_hydration_allows_distinct_homes_to_fetch_concurrently(
+    tmp_path, monkeypatch
+):
+    """A slow source for one cold profile must not stall another profile."""
+    from types import SimpleNamespace
+
+    from agent.secret_sources import registry
+
+    homes = [tmp_path / "alpha", tmp_path / "beta"]
+    for home in homes:
+        home.mkdir()
+    monkeypatch.setattr(
+        env_loader, "_load_secrets_config", lambda _home: {"fake": {"enabled": True}}
+    )
+    fetch_barrier = threading.Barrier(2, timeout=2)
+
+    def _fake_apply_all(_cfg, home, *, environ, isolated_environment=False):
+        assert isolated_environment is True
+        fetch_barrier.wait()
+        key = f"{home.name.upper()}_API_KEY"
+        environ[key] = f"{home.name}-only"
+        return SimpleNamespace(
+            sources=[SimpleNamespace()],
+            provenance={key: SimpleNamespace(source="fake")},
+        )
+
+    monkeypatch.setattr(registry, "apply_all", _fake_apply_all)
+    results: dict[str, dict[str, str]] = {}
+    errors: list[BaseException] = []
+
+    def _hydrate(home):
+        try:
+            results[home.name] = env_loader.hydrate_profile_secret_sources(home)
+        except BaseException as exc:  # test thread must report failures
+            errors.append(exc)
+
+    workers = [threading.Thread(target=_hydrate, args=(home,)) for home in homes]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=5)
+
+    assert not errors
+    assert all(not worker.is_alive() for worker in workers)
+    assert results == {
+        "alpha": {"ALPHA_API_KEY": "alpha-only"},
+        "beta": {"BETA_API_KEY": "beta-only"},
+    }
+
+
+def test_reset_during_cold_profile_hydration_retries_for_a_complete_snapshot(
+    tmp_path, monkeypatch
+):
+    """A reset cannot leave a home marked applied with no snapshot."""
+    from types import SimpleNamespace
+
+    from agent.secret_sources import registry
+
+    home = tmp_path / "secondary"
+    home.mkdir()
+    monkeypatch.setattr(
+        env_loader, "_load_secrets_config", lambda _home: {"fake": {"enabled": True}}
+    )
+    first_fetch_started = threading.Event()
+    release_first_fetch = threading.Event()
+    calls = {"count": 0}
+
+    def _fake_apply_all(_cfg, _home, *, environ, isolated_environment=False):
+        assert isolated_environment is True
+        calls["count"] += 1
+        if calls["count"] == 1:
+            first_fetch_started.set()
+            assert release_first_fetch.wait(timeout=5)
+        environ["TEST_PROVIDER_API_KEY"] = "profile-only"
+        return SimpleNamespace(
+            sources=[SimpleNamespace()],
+            provenance={
+                "TEST_PROVIDER_API_KEY": SimpleNamespace(source="fake")
+            },
+        )
+
+    monkeypatch.setattr(registry, "apply_all", _fake_apply_all)
+    result: dict[str, str] = {}
+
+    worker = threading.Thread(
+        target=lambda: result.update(env_loader.hydrate_profile_secret_sources(home))
+    )
+    worker.start()
+    assert first_fetch_started.wait(timeout=5)
+    env_loader.reset_secret_source_cache()
+    release_first_fetch.set()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert calls["count"] == 2
+    assert result == {"TEST_PROVIDER_API_KEY": "profile-only"}
+    assert env_loader.get_secret_source_values(home) == result
+
+
+def test_startup_source_apply_shares_the_same_home_hydration_lock(
+    tmp_path, monkeypatch
+):
+    """Concurrent startup calls for one home produce exactly one source fetch."""
+    from types import SimpleNamespace
+
+    from agent.secret_sources import registry
+
+    home = tmp_path / "secondary"
+    home.mkdir()
+    monkeypatch.setattr(
+        env_loader, "_load_secrets_config", lambda _home: {"fake": {"enabled": True}}
+    )
+    first_fetch_started = threading.Event()
+    release_first_fetch = threading.Event()
+    calls = {"count": 0}
+
+    def _fake_apply_all(_cfg, _home):
+        calls["count"] += 1
+        first_fetch_started.set()
+        assert release_first_fetch.wait(timeout=5)
+        return SimpleNamespace(
+            sources=[
+                SimpleNamespace(applied=[], result=SimpleNamespace(error="", warnings=[]))
+            ],
+            applied_any=False,
+            conflicts=[],
+        )
+
+    monkeypatch.setattr(registry, "apply_all", _fake_apply_all)
+    workers = [
+        threading.Thread(target=env_loader._apply_external_secret_sources, args=(home,))
+        for _ in range(2)
+    ]
+    workers[0].start()
+    assert first_fetch_started.wait(timeout=5)
+    workers[1].start()
+    release_first_fetch.set()
+    for worker in workers:
+        worker.join(timeout=5)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert calls["count"] == 1
