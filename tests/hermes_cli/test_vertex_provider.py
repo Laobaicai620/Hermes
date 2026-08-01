@@ -14,6 +14,47 @@ import pytest
 
 
 
+@pytest.mark.parametrize("alias", ["google-vertex", "vertex-ai", "gcp-vertex", "vertexai"])
+def test_alias_canonicalizes_to_vertex(alias):
+    from hermes_cli.models import _PROVIDER_ALIASES
+
+    assert _PROVIDER_ALIASES[alias] == "vertex"
+
+
+def test_google_vertex_not_confused_with_gemini():
+    """`google-vertex` must map to vertex, not the AI-Studio `gemini` provider."""
+    from hermes_cli.models import _PROVIDER_ALIASES
+
+    assert _PROVIDER_ALIASES["google-vertex"] == "vertex"
+    assert _PROVIDER_ALIASES["google-gemini"] == "gemini"
+
+
+def test_resolve_runtime_provider_mints_token(monkeypatch):
+    import agent.vertex_adapter as va
+    from hermes_cli import runtime_provider as rp
+
+    monkeypatch.setattr(va, "has_vertex_api_key", lambda: False)
+    monkeypatch.setattr(
+        va, "get_vertex_config",
+        lambda: ("ya29.TOKEN", "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi", "Authorization"),
+    )
+    rt = rp.resolve_runtime_provider(requested="vertex")
+    assert rt["provider"] == "vertex"
+    assert rt["api_mode"] == "chat_completions"
+    assert rt["source"] == "vertex-oauth"
+    assert rt["api_key"] == "ya29.TOKEN"
+    assert "aiplatform.googleapis.com" in rt["base_url"]
+    assert "auth_header" not in rt  # Authorization is the default
+
+
+def test_resolve_runtime_provider_alias(monkeypatch):
+    import agent.vertex_adapter as va
+    from hermes_cli import runtime_provider as rp
+
+    monkeypatch.setattr(va, "has_vertex_api_key", lambda: False)
+    monkeypatch.setattr(va, "get_vertex_config", lambda: ("t", "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/endpoints/openapi", "Authorization"))
+    rt = rp.resolve_runtime_provider(requested="google-vertex")
+    assert rt["provider"] == "vertex"
 
 
 def test_resolve_runtime_provider_raises_autherror_when_unresolved(monkeypatch):
@@ -21,12 +62,12 @@ def test_resolve_runtime_provider_raises_autherror_when_unresolved(monkeypatch):
     from hermes_cli import runtime_provider as rp
     from hermes_cli.auth import AuthError
 
-    monkeypatch.setattr(va, "get_vertex_config", lambda: (None, None))
+    monkeypatch.setattr(va, "get_vertex_config", lambda: (None, None, None))
     with pytest.raises(AuthError) as exc:
         rp.resolve_runtime_provider(requested="vertex")
     msg = str(exc.value)
+    assert "API Key" in msg
     assert "OAuth2" in msg
-    assert "not a static API key" in msg
 
 
 def test_vertex_registered_in_provider_registry():
