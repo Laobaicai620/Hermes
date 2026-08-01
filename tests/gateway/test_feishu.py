@@ -1246,6 +1246,160 @@ class TestAdapterBehavior(unittest.TestCase):
         self.assertTrue(result.success)
         self.assertTrue(captured["request"].request_body.reply_in_thread)
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_send_document_thread_99992402_retries_via_reply_api(self):
+        """Regression: file (.js/.md) sends into a Feishu thread with no reply
+        anchor used to fail with [99992402] (thread_id rejected as receive_id
+        on message.create). Now retries via the reply API anchored on the last
+        thread message, then falls back to chat_id.
+        """
+        from gateway.config import PlatformConfig
+        from plugins.platforms.feishu.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        calls = []
+
+        class _FileAPI:
+            def create(self, request):
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(file_key="file_123"),
+                )
+
+        class _MessageAPI:
+            def create(self, request):
+                calls.append(("create", request))
+                return SimpleNamespace(
+                    success=lambda: False,
+                    code=99992402,
+                    msg="field validation failed",
+                )
+
+            def reply(self, request):
+                calls.append(("reply", request))
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(message_id="om_file_replied"),
+                )
+
+            def list(self, request):
+                calls.append(("list", request))
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(
+                        items=[SimpleNamespace(message_id="om_last_in_thread")]
+                    ),
+                )
+
+        adapter._client = SimpleNamespace(
+            im=SimpleNamespace(
+                v1=SimpleNamespace(
+                    file=_FileAPI(),
+                    message=_MessageAPI(),
+                )
+            )
+        )
+
+        async def _direct(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with tempfile.NamedTemporaryFile("wb", suffix=".js", delete=False) as tmp:
+            tmp.write(b"// test script")
+            file_path = tmp.name
+
+        try:
+            with patch("plugins.platforms.feishu.adapter.asyncio.to_thread", side_effect=_direct):
+                result = asyncio.run(
+                    adapter.send_document(
+                        chat_id="oc_chat",
+                        file_path=file_path,
+                        metadata={"thread_id": "omt-thread"},
+                    )
+                )
+        finally:
+            os.unlink(file_path)
+
+        self.assertTrue(result.success, result.error)
+        # First attempt: create with thread_id as receive_id (the broken path)
+        self.assertEqual(calls[0][0], "create")
+        self.assertEqual(calls[0][1].request_body.receive_id, "omt-thread")
+        # Then list the thread to find an anchor message
+        self.assertEqual(calls[1][0], "list")
+        # Then reply anchored inside the thread
+        self.assertEqual(calls[2][0], "reply")
+        self.assertEqual(calls[2][1].message_id, "om_last_in_thread")
+        self.assertTrue(calls[2][1].request_body.reply_in_thread)
+
+    @patch.dict(os.environ, {}, clear=True)
+    def test_send_document_thread_99992402_falls_back_to_chat_id_when_no_anchor(self):
+        """If the thread contains no messages to anchor on, the file send
+        falls back to a plain message.create on the chat_id instead of
+        failing outright."""
+        from gateway.config import PlatformConfig
+        from plugins.platforms.feishu.adapter import FeishuAdapter
+
+        adapter = FeishuAdapter(PlatformConfig())
+        calls = []
+
+        class _FileAPI:
+            def create(self, request):
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(file_key="file_123"),
+                )
+
+        class _MessageAPI:
+            def create(self, request):
+                calls.append(("create", request))
+                return SimpleNamespace(
+                    success=lambda: False,
+                    code=99992402,
+                    msg="field validation failed",
+                )
+
+            def reply(self, request):
+                calls.append(("reply", request))
+                return SimpleNamespace(success=lambda: True)
+
+            def list(self, request):
+                calls.append(("list", request))
+                return SimpleNamespace(
+                    success=lambda: True,
+                    data=SimpleNamespace(items=[]),
+                )
+
+        adapter._client = SimpleNamespace(
+            im=SimpleNamespace(
+                v1=SimpleNamespace(
+                    file=_FileAPI(),
+                    message=_MessageAPI(),
+                )
+            )
+        )
+
+        async def _direct(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        with tempfile.NamedTemporaryFile("wb", suffix=".js", delete=False) as tmp:
+            tmp.write(b"// test script")
+            file_path = tmp.name
+
+        try:
+            with patch("plugins.platforms.feishu.adapter.asyncio.to_thread", side_effect=_direct):
+                result = asyncio.run(
+                    adapter.send_document(
+                        chat_id="oc_chat",
+                        file_path=file_path,
+                        metadata={"thread_id": "omt-thread"},
+                    )
+                )
+        finally:
+            os.unlink(file_path)
+
+        # list returned no anchor → final attempt is a plain chat_id create
+        self.assertEqual(calls[-1][0], "create")
+        self.assertEqual(calls[-1][1].request_body.receive_id, "oc_chat")
+
 
     @patch.dict(os.environ, {}, clear=True)
     def test_send_uses_post_for_every_chunk_of_multi_chunk_markdown(self):
