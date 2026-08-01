@@ -1054,6 +1054,41 @@ class TestSetupFilesSlashCommand:
         adapter._handle_setup_files_command.assert_awaited_once()
         adapter.handle_message.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_setup_files_keys_oauth_by_email_not_resource_name(self, adapter):
+        """The per-user OAuth key must be the sender's email (``user_id``),
+        NOT the ``users/{id}`` resource name (``user_id_alt``).
+
+        Regression for #75492: ``/setup-files`` stored the token under
+        ``user_id_alt`` (always the resource name), while ``_send_file`` reads
+        it back by email, so the two keys never matched and native attachment
+        delivery failed permanently after a successful authorization.
+        """
+        adapter._handle_setup_files_command = AsyncMock(return_value=True)
+        adapter._build_message_event = AsyncMock(
+            return_value=MessageEvent(
+                text="/setup-files start",
+                message_type=MessageType.TEXT,
+                source=adapter.build_source(
+                    chat_id="spaces/S",
+                    chat_name="DM",
+                    chat_type="dm",
+                    # Email is the canonical id; resource name is the alt.
+                    user_id="ramon@example.com",
+                    user_name="Ramón",
+                    thread_id="spaces/S/threads/T",
+                    user_id_alt="users/12345",
+                ),
+                raw_message={},
+                message_id="spaces/S/messages/M",
+            )
+        )
+        await adapter._dispatch_message({}, {})
+        adapter._handle_setup_files_command.assert_awaited_once()
+        kwargs = adapter._handle_setup_files_command.await_args.kwargs
+        assert kwargs["sender_email"] == "ramon@example.com"
+        assert kwargs["sender_email"] != "users/12345"
+
 
 class TestUserOAuthHelper:
     @staticmethod
@@ -1095,10 +1130,10 @@ class TestUserOAuthHelper:
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         users_dir = tmp_path / "google_chat_user_tokens"
         users_dir.mkdir(parents=True)
-        (users_dir / "alice@example.com.json").write_text("{}")
-        (users_dir / "bob@example.com.json").write_text("{}")
+        (users_dir / "alice@example.com.json").write_text("{}", encoding="utf-8")
+        (users_dir / "bob@example.com.json").write_text("{}", encoding="utf-8")
         # Legacy file should NOT appear in the list.
-        (tmp_path / "google_chat_user_token.json").write_text("{}")
+        (tmp_path / "google_chat_user_token.json").write_text("{}", encoding="utf-8")
 
         from plugins.platforms.google_chat.oauth import list_authorized_emails
         assert list_authorized_emails() == [
@@ -1237,7 +1272,7 @@ class TestThreadCountStore:
         as fresh, move on. The next incr() will overwrite."""
         from plugins.platforms.google_chat.adapter import _ThreadCountStore
         path = tmp_path / "counts.json"
-        path.write_text("not valid json {")
+        path.write_text("not valid json {", encoding="utf-8")
         store = _ThreadCountStore(path)
         store.load()
         assert store.get("spaces/X", "spaces/X/threads/T") == 0
@@ -1246,7 +1281,7 @@ class TestThreadCountStore:
         assert prev == 0
         # File now has valid JSON.
         import json
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         assert data == {"spaces/X": {"spaces/X/threads/T": 1}}
 
 
