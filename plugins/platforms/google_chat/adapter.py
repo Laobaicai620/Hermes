@@ -1548,6 +1548,19 @@ class GoogleChatAdapter(BasePlatformAdapter):
 
         return True, ""
 
+    @staticmethod
+    def _oauth_identity_key(user_id: Optional[str]) -> Optional[str]:
+        """Canonical per-user OAuth token lookup key.
+
+        Both the write path (``/setup-files``) and the read path
+        (``_send_file`` → ``_last_sender_by_chat``) must pass the SAME
+        identity through this so the token-file basename matches at both
+        ends.  ``user_id`` is the canonical sender identity (email,
+        falling back to the ``users/{id}`` resource name when the sender
+        has no email — bot-to-bot or system events).
+        """
+        return (user_id or "").strip().lower() or None
+
     async def _dispatch_message(self, msg: Dict[str, Any], envelope: Dict[str, Any]) -> None:
         """Translate a Chat message payload to a MessageEvent and hand off.
 
@@ -1563,15 +1576,18 @@ class GoogleChatAdapter(BasePlatformAdapter):
             # Short-circuit /setup-files before the agent dispatch.
             text = (event.text or "").strip()
             if text.startswith("/setup-files") and event.source is not None:
-                # The sender's email (user_id_alt) is the per-user OAuth
-                # key — the bot stores this user's token at
+                # ``user_id`` is the canonical identity (email, falling
+                # back to the ``users/{id}`` resource name) — the SAME
+                # key ``_send_file`` later looks the token up by.  The
+                # bot stores this user's token at
                 # ${HERMES_HOME}/google_chat_user_tokens/<sanitized>.json
                 # so when User B asks for a file later in B's DM, B's
                 # token gets used (not the first person who set up files).
-                sender_email = (
-                    event.source.user_id_alt
-                    if event.source and event.source.user_id_alt
-                    else None
+                sender_email = self._oauth_identity_key(
+                    event.source.user_id if event.source else None
+                )
+                logger.debug(
+                    "[GoogleChat] /setup-files identity key: %s", sender_email,
                 )
                 handled = await self._handle_setup_files_command(
                     chat_id=event.source.chat_id,
@@ -1824,12 +1840,15 @@ class GoogleChatAdapter(BasePlatformAdapter):
         sender_display = sender.get("displayName") or sender.get("email") or sender_name
         sender_email = sender.get("email") or ""
 
-        # Cache the asker's email per chat_id so _send_file can pick the
-        # right per-user OAuth token when the agent later wants to send
-        # an attachment in this conversation. Lower-cased so cache hits
-        # match the sanitized token-file lookup.
-        if sender_email and space_name:
-            self._last_sender_by_chat[space_name] = sender_email.strip().lower()
+        # Cache the sender's identity per chat_id so _send_file can pick
+        # the right per-user OAuth token when the agent later wants to
+        # send an attachment. Uses the SAME key derivation as the
+        # /setup-files write path (``_oauth_identity_key``) — email when
+        # available, falling back to the ``users/{id}`` resource name —
+        # so the token-file basename matches at both ends.
+        identity = self._oauth_identity_key(sender_email or sender_name)
+        if identity and space_name:
+            self._last_sender_by_chat[space_name] = identity
 
         chat_type = "dm" if space_type in {"DIRECT_MESSAGE", "DM"} else "group"
         text = msg.get("argumentText") or msg.get("text") or ""
@@ -3142,6 +3161,10 @@ class GoogleChatAdapter(BasePlatformAdapter):
         mime = mime_hint or "application/octet-stream"
 
         sender_email = self._last_sender_by_chat.get(chat_id)
+        logger.debug(
+            "[GoogleChat] _send_file identity lookup for %s: %s",
+            chat_id, sender_email,
+        )
         chat_api, identity = await self._acquire_user_chat_api(sender_email)
 
         # No user OAuth → can't upload natively. Surface clear setup
