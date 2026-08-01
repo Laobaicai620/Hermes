@@ -2419,7 +2419,7 @@ def save_permanent_allowlist(patterns: set):
 # =========================================================================
 
 def prompt_dangerous_approval(command: str, description: str,
-                              timeout_seconds: int | None = None,
+                              timeout_seconds: int | float | None = None,
                               allow_permanent: bool = True,
                               approval_callback=None,
                               *, smart_denied: bool = False) -> str:
@@ -2441,6 +2441,8 @@ def prompt_dangerous_approval(command: str, description: str,
     """
     if timeout_seconds is None:
         timeout_seconds = _get_approval_timeout()
+    else:
+        timeout_seconds = _normalize_approval_timeout(timeout_seconds)
 
     # Redact secrets before any user-visible rendering. The original
     # `command` is still what executes after approval; only the displayed
@@ -2645,7 +2647,34 @@ def is_approval_bypass_active() -> bool:
     )
 
 
-def _get_approval_timeout() -> int:
+def _normalize_approval_timeout(
+    raw, default: int | float = 300
+) -> int | float | None:
+    """Normalize ``approvals.timeout`` values.
+
+    Returns a positive number of seconds for finite timeouts. Returns
+    ``None`` when the configured value explicitly disables timeout-based
+    auto-denial. This lets a human approval prompt remain pending while the
+    user is away, instead of treating absence as denial.
+    """
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in {"", "0", "none", "false", "never", "off"}:
+            return None
+        raw = normalized
+    if isinstance(raw, (int, float)):
+        value = raw
+    else:
+        try:
+            value = int(raw)
+        except (ValueError, TypeError):
+            return default
+    return None if value <= 0 else value
+
+
+def _get_approval_timeout() -> int | float | None:
     """Read the approval timeout from config. Defaults to 300 seconds.
 
     The default matches DEFAULT_CONFIG["approvals"]["timeout"]. Gateway
@@ -2653,10 +2682,10 @@ def _get_approval_timeout() -> int:
     of minutes; 60s proved too tight in practice (Telegram taps landed after
     the wait had already failed closed).
     """
-    try:
-        return int(_get_approval_config().get("timeout", 300))
-    except (ValueError, TypeError):
-        return 300
+    return _normalize_approval_timeout(
+        _get_approval_config().get("timeout", 300),
+        default=300,
+    )
 
 
 def _get_cron_approval_mode() -> str:
@@ -3312,7 +3341,7 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
         touch_activity_if_due = None
 
     _now = time.monotonic()
-    _deadline = _now + max(timeout, 0)
+    _deadline = None if timeout is None else _now + timeout
     _activity_state = {"last_touch": _now, "start": _now}
     resolved = False
     while True:
@@ -3333,10 +3362,14 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict,
             entry.event.set()
             resolved = True
             break
-        _remaining = _deadline - time.monotonic()
-        if _remaining <= 0:
-            break
-        if entry.event.wait(timeout=min(1.0, _remaining)):
+        if _deadline is None:
+            _wait_seconds = 1.0
+        else:
+            _remaining = _deadline - time.monotonic()
+            if _remaining <= 0:
+                break
+            _wait_seconds = min(1.0, _remaining)
+        if entry.event.wait(timeout=_wait_seconds):
             resolved = True
             break
         if touch_activity_if_due is not None:
