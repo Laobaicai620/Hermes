@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from hermes_constants import OPENROUTER_BASE_URL
 from hermes_cli.config import load_env
@@ -1954,13 +1954,18 @@ class CredentialPool:
                 logger.info("credential pool: rotated to %s", _next_label)
             return next_entry
 
-    def acquire_lease(self, credential_id: Optional[str] = None) -> Optional[str]:
-        """Acquire a soft lease on a credential.
+    def acquire_lease(
+        self,
+        credential_id: Optional[str] = None,
+        *,
+        entry_filter: Optional[Callable[[PooledCredential], bool]] = None,
+    ) -> Optional[str]:
+        """Acquire a soft lease on an available credential.
 
-        If a specific credential_id is provided, lease that entry directly.
-        Otherwise prefer the least-leased available credential, using priority as
-        a stable tie-breaker. When every credential is already at the soft cap,
-        still return the least-leased one instead of blocking.
+        ``entry_filter`` narrows automatic selection without weakening normal
+        rotation. Callers that bind a pool to a more specific runtime, such as
+        a delegated Azure child sharing an ``openai-api`` provider name, can
+        require an endpoint-compatible entry before a lease is acquired.
         """
         with self._lock:
             if credential_id:
@@ -1969,6 +1974,12 @@ class CredentialPool:
                 return credential_id
 
             available = self._available_entries(clear_expired=True, refresh=True)
+            if entry_filter is not None:
+                try:
+                    available = [entry for entry in available if entry_filter(entry)]
+                except Exception as exc:
+                    logger.warning("credential pool: lease entry filter failed: %s", exc)
+                    return None
             if not available:
                 return None
 
